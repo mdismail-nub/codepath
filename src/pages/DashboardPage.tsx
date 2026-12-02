@@ -6,21 +6,11 @@ import { PageContainer } from '../components/Layout'
 import { EmptyState, Spinner, StatCard } from '../components/StatCard'
 import { useAuth } from '../contexts/AuthContext'
 import { fetchContests, fetchProblems, fetchUserStats, fetchUserSubmissions } from '../lib/queries'
+import { SUBMISSION_STATUS_CLASS, SUBMISSION_STATUS_LABEL } from '../lib/judge'
 import type { Contest, Problem, Submission } from '../lib/types'
 
-const statusLabel: Record<Submission['status'], string> = {
-  pending: 'Pending',
-  accepted: 'Accepted',
-  'wrong-answer': 'Wrong Answer',
-  'runtime-error': 'Runtime Error',
-}
-
-const statusClass: Record<Submission['status'], string> = {
-  pending: 'text-amber-700 dark:text-amber-300',
-  accepted: 'text-emerald-700 dark:text-emerald-300',
-  'wrong-answer': 'text-red-700 dark:text-red-300',
-  'runtime-error': 'text-red-700 dark:text-red-300',
-}
+const statusLabel = SUBMISSION_STATUS_LABEL
+const statusClass = SUBMISSION_STATUS_CLASS
 
 export function DashboardPage() {
   const { user, profile } = useAuth()
@@ -146,7 +136,7 @@ export function DashboardPage() {
                 </ul>
               )}
               {recent.length > 0 && (
-                <Link to="/profile" className="mt-3 inline-block text-sm font-medium text-zinc-900 underline-offset-4 hover:underline dark:text-white">
+                <Link to="/submissions" className="mt-3 inline-block text-sm font-medium text-zinc-900 underline-offset-4 hover:underline dark:text-white">
                   View full submission history →
                 </Link>
               )}

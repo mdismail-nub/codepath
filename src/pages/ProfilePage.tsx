@@ -8,14 +8,10 @@ import { EmptyState, Spinner, StatCard } from '../components/StatCard'
 import { useAuth } from '../contexts/AuthContext'
 import { db } from '../lib/firebase'
 import { fetchUserStats, fetchUserSubmissions } from '../lib/queries'
+import { SUBMISSION_STATUS_LABEL } from '../lib/judge'
 import type { Submission } from '../lib/types'
 
-const statusLabel: Record<Submission['status'], string> = {
-  pending: 'Pending',
-  accepted: 'Accepted',
-  'wrong-answer': 'Wrong Answer',
-  'runtime-error': 'Runtime Error',
-}
+const statusLabel = SUBMISSION_STATUS_LABEL
 
 export function ProfilePage() {
   const { user, profile } = useAuth()

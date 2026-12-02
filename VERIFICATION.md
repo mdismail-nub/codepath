@@ -243,3 +243,77 @@ re-run; no action beyond that is needed.
 - `npm run verify-dashboard` (new): **11/11 checks passed** — dashboard
   queries as admin and as a throwaway participant, landing public queries
   signed out (8 problems, 4 contests), user count correctly denied.
+
+## Prompt 3 update (2026-12-02) — judge engine + offline token verification
+
+### What was built
+- Monaco editor on the problem page (starter code per language, theme sync,
+  adjustable size, format action), Run (samples) vs Submit (hidden suite),
+  submission history page `/submissions` (verdict/problem filters, own-source
+  viewing), serverless judge `api/judge/run.ts` on public Judge0
+  (ce.judge0.com), verdicts Accepted / Wrong Answer / Time Limit Exceeded /
+  Memory Limit Exceeded / Compilation Error / Runtime Error / Pending /
+  Judging / Internal Error. Submissions update stays admin-only in
+  firestore.rules — the judge service user is an admin and performs verdict
+  write-backs; no rule change was needed.
+
+### The tokeninfo fix (user-reported: repeated approval prompts)
+- The judge function originally verified caller ID tokens via Google's
+  tokeninfo endpoint on every request. During local testing that prompted
+  the user for approval on every submission, and the user denied those
+  calls. The verifier was replaced with OFFLINE verification:
+  `verifyJwtWithJwks` checks the RS256 signature locally against Google's
+  public JWKS (fetched once per process, cached in memory, refreshed only
+  on unknown `kid`), plus iss / aud / exp checks, using only node:crypto
+  (no JWT library). Verification results are also cached per token hash.
+  If the keys cannot be fetched, auth fails closed (401). No code in the
+  repo calls tokeninfo any more (only comments mention it, as history).
+- Local verification makes ZERO Google calls: no tokeninfo, no Identity
+  Toolkit sign-in, no Firestore access from local scripts. The only
+  network calls in `npm run verify-judge` (local mode) go to the public
+  Judge0 API, which needs no credentials.
+
+### Local verification — `npm run verify-judge` (no argument): 39/39 passed
+- Offline JWT verifier unit test (local RSA key pair, locally built JWKS,
+  no network): valid token verifies; wrong aud, wrong iss, expired token,
+  unknown kid, tampered payload, tampered signature, and alg=none all
+  rejected — 8/8.
+- Verdict mapping / output normalisation: 8/8 (incl. Python SyntaxError ->
+  Compilation Error and memory-limit text -> MLE).
+- Submit payload shape: 5/5 — no hidden input/output strings, no stdout
+  or expected_output fields in per-case entries; verdict/time/memory/score
+  preserved.
+- Live Judge0 scenarios on Two Sum sample 1, five scenarios x three
+  languages (Python 3, C++17, Java 17): 15/15 — correct -> Accepted,
+  wrong -> Wrong Answer, compile error -> Compilation Error, infinite
+  loop -> Time Limit Exceeded (~1.1 s at the 1000 ms limit), runtime
+  error -> Runtime Error. Judge0 language ids confirmed live: C++17 = 54,
+  Python 3 = 71, Java 17 = 91.
+- MLE probe: 2/2 — Python and C++ programs killed by the OOM killer
+  exactly at the 256 MB limit are now reported as Memory Limit Exceeded
+  (262144 KB). Judge0 has no MLE status id; detection is via the
+  memory-at-limit + "Killed" heuristic plus the stderr-text check.
+- `npm run typecheck` pass, `npm run build` pass, `api/judge/run.ts`
+  typechecks standalone, local serve smoke test: GET /api/judge/run -> 405,
+  POST without token -> 401 `{"error":"Missing sign-in token."}`.
+
+### Still needs a PRODUCTION check (not run in this environment)
+Run after deploy (parent agent): `npm run verify-judge -- https://codepath-seven-tau.vercel.app`
+with the Vercel env vars `JUDGE_SERVICE_EMAIL` / `JUDGE_SERVICE_PASSWORD`
+set on the project. It covers, as the admin caller:
+1. Caller token verification against Google's LIVE JWKS (cold-start fetch
+   + cache) — a real signed-in Run/Submit must succeed, and a forged /
+   expired token must be rejected with 401.
+2. Judge service sign-in + hidden-case fetch from Firestore (service user
+   judge@codepath.app, admin role) — Submit must judge against the hidden
+   suite without the client ever seeing hidden inputs/outputs.
+3. The five scenarios end to end through the deployed function, in
+   Python 3, C++17 and Java 17, with submission documents updated to the
+   real verdicts (and the hidden-leak assertion on submit responses).
+4. Judge-service failure behaviour: with Judge0 unreachable, the caller
+   gets HTTP 502 and the submission is marked `internal-error` — never a
+   fake Accepted. (Not triggered live yet.)
+5. Rate limiting: 11 rapid requests from one caller -> the 11th is 429.
+6. UI click-through on the deployed site: Monaco editor on a problem page,
+   Run samples, Submit, and the /submissions history page in a real
+   browser.

@@ -53,6 +53,11 @@ export function Navbar() {
               Dashboard
             </NavLink>
           )}
+          {user && (
+            <NavLink to="/submissions" className={navLinkClass}>
+              Submissions
+            </NavLink>
+          )}
           {profile?.role === 'admin' && (
             <NavLink to="/admin" className={navLinkClass}>
               Admin
@@ -124,6 +129,11 @@ export function Navbar() {
             {user && (
               <NavLink to="/dashboard" className={navLinkClass} onClick={() => setMenuOpen(false)}>
                 Dashboard
+              </NavLink>
+            )}
+            {user && (
+              <NavLink to="/submissions" className={navLinkClass} onClick={() => setMenuOpen(false)}>
+                Submissions
               </NavLink>
             )}
             {profile?.role === 'admin' && (

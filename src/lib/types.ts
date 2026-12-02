@@ -6,7 +6,20 @@ export type Difficulty = 'Easy' | 'Medium' | 'Hard'
 
 export type ContestStatus = 'upcoming' | 'running' | 'ended'
 
-export type SubmissionStatus = 'pending' | 'accepted' | 'wrong-answer' | 'runtime-error'
+/**
+ * Submission verdicts. The judge function (api/judge/run.ts) writes these;
+ * 'accepted' is the value dashboard stats and solved status check for.
+ */
+export type SubmissionStatus =
+  | 'pending'
+  | 'judging'
+  | 'accepted'
+  | 'wrong-answer'
+  | 'time-limit-exceeded'
+  | 'memory-limit-exceeded'
+  | 'compilation-error'
+  | 'runtime-error'
+  | 'internal-error'
 
 export interface UserProfile {
   uid: string
@@ -82,11 +95,25 @@ export interface Submission {
   userId: string
   problemId: string
   problemTitle: string
+  problemCode?: string
   language: string
+  /** Stable language key, e.g. 'cpp17' — see src/lib/languages.ts. */
+  languageKey?: string
   code: string
   status: SubmissionStatus
-  /** Human-readable verdict shown while judging is not yet implemented. */
+  /** Human-readable verdict shown in the UI. */
   verdict: string
+  /** Max wall/CPU time across judged cases, milliseconds (judge-written). */
+  timeMs?: number | null
+  /** Max memory across judged cases, kilobytes (judge-written). */
+  memoryKb?: number | null
+  /** Cases passed / total cases (judge-written, submit mode only). */
+  passedCases?: number | null
+  totalCases?: number | null
+  /** Points earned: problem points when Accepted, else 0 (judge-written). */
+  score?: number | null
+  /** Judge-side error message, e.g. when the judge service failed. */
+  error?: string | null
   createdAt: Timestamp | null
 }
 

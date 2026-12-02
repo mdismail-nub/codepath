@@ -12,9 +12,11 @@
     "verify-problems": "node --env-file=.env scripts/verify-problems.mjs",
     "lint": "oxlint",
     "preview": "vite preview",
-    "verify-dashboard": "node --env-file=.env scripts/verify-dashboard.mjs"
+    "verify-dashboard": "node --env-file=.env scripts/verify-dashboard.mjs",
+    "verify-judge": "node --env-file=.env scripts/verify-judge.mjs"
   },
   "dependencies": {
+    "@monaco-editor/react": "^4.7.0",
     "firebase": "^13.4.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -28,6 +30,7 @@
     "@vitejs/plugin-react": "^6.3.0",
     "oxlint": "^1.94.0",
     "tailwindcss": "^4.3.5",
+    "tsx": "^4.23.15",
     "typescript": "~7.0.2",
     "vite": "^8.4.0"
   }

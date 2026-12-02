@@ -15,6 +15,7 @@ import { ProblemDetailPage } from './pages/ProblemDetailPage'
 import { ProblemsPage } from './pages/ProblemsPage'
 import { ProfilePage } from './pages/ProfilePage'
 import { RegisterPage } from './pages/RegisterPage'
+import { SubmissionsPage } from './pages/SubmissionsPage'
 
 export default function App() {
   return (
@@ -43,6 +44,14 @@ export default function App() {
                 element={
                   <RequireAuth>
                     <ProfilePage />
+                  </RequireAuth>
+                }
+              />
+              <Route
+                path="/submissions"
+                element={
+                  <RequireAuth>
+                    <SubmissionsPage />
                   </RequireAuth>
                 }
               />
