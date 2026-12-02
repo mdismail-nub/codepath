@@ -709,3 +709,254 @@ rules required).
   loading state longer instead of instant (possibly wrong) zeros — a
   deliberate trade-off, not a bug.
 - The private-contest gate remains UI-level (unchanged from Prompt 4).
+
+# Prompt 5 — Contestant Workspace (2026-12-03)
+
+The dedicated participant experience during a contest: overview,
+workspace, server-clock countdown, live ICPC standings, per-problem
+status, and a contestant profile. Built on the Prompt 4 contest
+machinery; nothing from it was redesigned.
+
+## What was built
+
+### Contest overview (`/contests/:id`)
+
+- Title, description, start/end in Asia/Dhaka, live countdown,
+  registration status (open until the deadline / closed / ended),
+  problem count, and a **Rules** section — the admin-supplied text, or
+  the built-in standard rules when the contest has none.
+- A **Scoring** row states the configured mode (ICPC with 20 penalty
+  minutes per wrong submission, or points) so participants see the
+  rules before joining.
+- Join button when registration is open; once joined and the contest
+  is running (or ended), an **Enter workspace** button appears and
+  problem links route into the workspace.
+- Standings on the overview now come from the server-computed
+  standings document (with the old client-side computation as a
+  fallback), so participants finally see the full leaderboard — the
+  Prompt 4 limitation is gone (see "Why standings are server-side"
+  below).
+
+### Contest workspace (`/contests/:id/workspace`)
+
+- **Top bar:** contest name, live countdown (server clock, see
+  below), Standings / My submissions tabs, Exit contest (back to the
+  overview).
+- **Left sidebar:** problem list A–D with per-problem status —
+  Not attempted / Attempted / Accepted — from the participant's own
+  submissions, plus the problem's letter, title, and points.
+- **Main section:** full problem statement (statement, input/output
+  format, constraints, sample test cases) via the shared
+  `ProblemStatement` component.
+- **Code editor:** language selector (C++17 / Python 3 / Java 17),
+  Monaco editor, Run (samples) and Submit (hidden suite) — the same
+  editor component the problem page uses (`ContestEditor`), so the
+  behaviour is identical. Responsive: sidebar collapses to a
+  horizontal problem picker on small screens.
+- **Access rules:** requires sign-in; participants who have not joined
+  are redirected to the overview (with a note); admins get a read-only
+  view (submit disabled, banner explains why); before the start, the
+  problem list is visible but the editor is locked; after the end, the
+  workspace is read-only and the final standings are shown.
+- Tabs: Problems / Standings / My submissions. "My submissions" lists
+  the participant's own contest submissions with verdicts, language,
+  time, and memory.
+
+### Countdown — server clock, not the local clock
+
+- `src/lib/clock.ts`: a single HEAD request to the same origin reads
+  the `Date` response header and caches the offset between the
+  server clock and the local clock. `useServerNow()` returns a
+  ticking server-aligned time. No new dependency, no extra Firebase
+  call.
+- The countdown is only a display: enforcement is server-side.
+  The judge function rejects contest submissions before the start
+  (403) and after the end (410) using its own clock, and the
+  Firestore rules enforce the same window on submission creation
+  (`contestSubmissionAllowed`, `request.time` is server time).
+  A participant with a skewed local clock can neither submit early
+  nor late.
+
+### Live standings — ICPC scoring
+
+- **Scoring engine** (`src/lib/scoring.ts`, pure, tested): default
+  **ICPC** — one solved count per Accepted problem; penalty = minutes
+  from contest start to the first Accepted submission + 20 penalty
+  minutes per wrong submission before it; unsolved problems add no
+  penalty; rank by solved count first, then total penalty.
+  **Compilation errors add no penalty by default** (ACM ICPC
+  convention) — the engine counts only wrong-answer/runtime/time-limit
+  style verdicts as penalty submissions; `compileErrorCountsAsPenalty`
+  in the contest's scoring config can turn it on.
+- **Configurable per contest:** `Contest.scoring = { type: 'icpc' |
+  'points', penaltyPerWrongMinutes: 20, compileErrorCountsAsPenalty:
+  false }`, set in the wizard's Details step (ICPC is the default;
+  the old points mode is still available). `computeLeaderboard` in
+  `src/lib/contests.ts` is now a thin wrapper over the same engine in
+  points mode — behaviour-identical, covered by the same fixture.
+- **Why standings are server-side:** Firestore rules deliberately
+  deny reading other participants' submissions (that protection is
+  untouched), so no client can compute the leaderboard. The judge
+  function recomputes a `contestStandings/{contestId}` document after
+  every judged contest submission (best-effort — a standings write
+  failure never fails the submission) and clients subscribe to it live
+  with `onSnapshot`. Rows carry only name, username, solved count,
+  total penalty, and per-problem cells — no code, no emails.
+- Standings update automatically: an Accepted submission refreshes
+  the document, and every subscribed client (overview, workspace,
+  admin dashboard) re-renders without a reload.
+
+### Scoping fix (the Prompt 4.1 live-check finding — now fixed)
+
+During the Prompt 4.1 live check, the admin dashboard's submission
+counts were window-based, not contest-scoped: a Two Sum submission
+made before the test contest was created counted in its totals
+because it fell inside `[startAt, endAt]`. Now, everywhere —
+standings engine, admin dashboard counts/monitor, contest overview
+standings — **only submissions by registered participants, for the
+contest's problems, inside `[startAt, endAt]` count**. Submissions
+made from the plain problem page during the window still count toward
+standings (Prompt 4 behaviour), because they carry no `contestId`
+but are by a registered participant for a contest problem inside the
+window; submissions before the contest was created, or by a
+non-participant, never do.
+
+### Contestant profile (`/profile`)
+
+A **Contest history** section: every contest the user has joined,
+with its status (running/ended/upcoming), the participant's rank,
+solved count, and total penalty read from the standings document
+when available, and a link into the workspace. Alongside the existing
+submission statistics (total, accepted, acceptance rate).
+
+### Judge function changes (`api/judge/run.ts`)
+
+- Accepts an optional `contestId` in the request body (validated as
+  a non-empty string; bad values are rejected 400).
+- In submit mode, before judging, it fetches the contest, the
+  participant document, and (for practice problems) the problem:
+  404 when the contest is missing, 403 when the caller is not a
+  registered participant, 403 before the start, 410 after the end.
+  The gate never runs in Run mode (samples only).
+- After the verdict is persisted, it recomputes the standings
+  document for the contest (best-effort, logged, never fails the
+  submission).
+- The function is self-contained by design and carries its own
+  mirror of the scoring algorithm (`buildStandingsRows`) and the
+  submission gate (`validateContestSubmission`); both mirrors are
+  tested with the **same fixture** as the client-side engine, so a
+  drift between them shows up as a test failure.
+- Submissions created from the workspace carry a `contestId` field
+  (`Submission.contestId?`); plain problem-page submissions carry
+  none and stay open practice.
+
+### Firestore rules (`firestore.rules`)
+
+- New `contestStandings/{contestId}` match: read by admins, by
+  anyone when the contest is a published public contest, or by a
+  registered participant; write by admins only (the judge function
+  writes with its admin service account, so it is covered).
+- Submission creation now also requires `contestSubmissionAllowed()`
+  when a `contestId` is present: the caller is a registered
+  participant and the contest is running per server time
+  (`request.time`). Practice submissions (no `contestId`) are
+  unaffected.
+- **Deploy order:** the rules must be published before (or with)
+  the code — the standings reads and the submission guard depend on
+  them. Old code + new rules is safe; new code + old rules would
+  show empty standings (the subscription errors, and the UI falls
+  back to client-side computation) but would not break joining or
+  practice submissions.
+
+## Checks run (local, zero Google calls)
+
+| Check | Command | Result |
+| --- | --- | --- |
+| TypeScript typecheck | `npm run typecheck` | ✅ Pass (0 errors) |
+| Production build | `npm run build` | ✅ Pass (chunk-size warning only, pre-existing) |
+| Lint | `npx oxlint` | ✅ 0 errors, 16 warnings — all pre-existing classes (e.g. setState-in-effect in AdminContestPage from Prompt 4.1); none in new files |
+| Offline contest checks | `npm run verify-contests` | ✅ **81/81 passed** (was 61/61) — new section (h), 20 checks: ICPC penalty math (Alice 2 solved / penalty 50 / 300 pts, Bob CE adds no penalty = 8, Dave's pre-contest Accepted ignored = 60, ranking Alice > Bob > Dave > Carol, per-problem cells, CE opt-in → Bob 28, points-mode parity with the old `computeLeaderboard`, config defaults, `problemAttemptStatus`, clock offset) |
+| Offline judge checks | `npx tsx scripts/verify-judge-local.ts` | ✅ **52/52 passed** (was 40/40) — new 12 checks: `buildStandingsRows` on the same fixture produces the same rows as the client engine, and `validateContestSubmission` gate cases (404 missing contest, 400 bad contestId, 403 not registered, 403 before start, 410 after end, allowed, 1 ms before end) |
+
+New files: `src/lib/scoring.ts`, `src/lib/clock.ts`,
+`src/components/ProblemStatement.tsx`,
+`src/components/ContestEditor.tsx`,
+`src/components/StandingsTable.tsx`,
+`src/pages/ContestWorkspacePage.tsx`. Modified: `src/lib/types.ts`
+(scoring + standings types, `Submission.contestId?`),
+`src/lib/queries.ts` (standings fetch/subscribe, participations),
+`src/lib/contests.ts` (`computeLeaderboard` delegates to the engine),
+`src/lib/judge.ts` (`contestId` in the request),
+`src/App.tsx` (workspace route), `src/pages/ContestDetailPage.tsx`
+(server-clock countdown, rules section, Enter-workspace button,
+standings from the standings document),
+`src/pages/AdminContestPage.tsx` (StandingsTable, participant-scoped
+submissions, Scoring/Rules detail rows),
+`src/pages/ProfilePage.tsx` (Contest history),
+`src/components/ContestWizard.tsx` (scoring select + rules textarea),
+`src/pages/ProblemDetailPage.tsx` (rewritten slimmer on the shared
+components), `api/judge/run.ts`, `firestore.rules`. Deleted:
+`src/components/LeaderboardTable.tsx` (fully replaced by
+`StandingsTable`; also removed from GitHub in a separate commit).
+
+## Push / deploy (2026-12-03)
+
+- Pushed to `mdismail-nub/codepath` main as **4257909**
+  ("Prompt 5: Contestant Workspace — ICPC standings, server clock,
+  live leaderboard, workspace UI", 75 paths), then
+  **daa43ba** deleting `src/components/LeaderboardTable.tsx` from
+  GitHub (snapshot pushes cannot delete files).
+- Vercel: 4257909 deploy **READY**; the daa43ba deploy was still
+  BUILDING when checked (it only removes a dead file, so production
+  already serves the Prompt 5 code).
+- Firestore rules publish: the first publish attempt was **rejected
+  by the console** — a real bug in my rules file, not a transcription
+  error. Firestore rules functions contain only `let` bindings and a
+  single `return` expression (no `if` statements), and a path
+  interpolation `$(...)` takes a single variable, not an expression.
+  My `contestSubmissionAllowed` used three `if ... return` lines and
+  `$(contestId + '_' + request.auth.uid)`; the `contestStandings`
+  read rule had the same interpolation bug. Fixed by rewriting the
+  function as a ternary over two helpers (`isRegisteredParticipant`,
+  which builds the doc id in a `let` binding first, and
+  `contestIsRunning`) and routing the standings read through the
+  helper. The fixed file was verified against the local Firestore
+  emulator (firebase-tools 15.37 + Temurin JRE 21 in `~/java`;
+  emulator needs `JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true`
+  and Java on PATH): rules compile clean and **11/11 behavioural
+  checks passed** via REST + unsigned test JWTs — registered +
+  in-window allows, unregistered / ended / upcoming / missing
+  contest / submitting-as-another-user all deny (403), practice
+  submissions (no `contestId`) unaffected, public standings readable
+  signed-out, private standings readable only by a registered
+  participant. Republish in progress via the cloud browser.
+- Rules-fix commit: the corrected `firestore.rules` + this
+  VERIFICATION.md update, pushed after the emulator verification
+  (commit SHA recorded in the sync file).
+
+## What is still not verified (pending rules publish + live test)
+
+Live verification with two participant accounts (§7 of the prompt),
+after the rules are published:
+
+1. Create a test contest (admin), two throwaway participant accounts.
+2. One participant solves A (Accepted); the other submits Wrong
+   Answer then Accepted on A, and Accepted on B. Verify the standings
+   order and penalty live, without reload, in both browsers.
+3. Verify per-problem statuses (Not attempted / Attempted /
+   Accepted) and actual verdicts in the sidebar and My submissions.
+4. Verify the countdown runs from the server clock (display) and
+   that joining / entering the workspace works.
+5. Verify access restrictions: a non-joined participant is sent to
+   the overview; an admin sees the read-only workspace.
+6. End the contest early: verify submitting is blocked in the UI and
+   by the judge (410), submission history is preserved, the final
+   status and final standings are shown, and the profile contest
+   history shows the rank.
+7. Clean up the test contest and both test accounts (Auth + users
+   docs), leaving only the 3 real users.
+
+One item from Prompt 4.1 remains unverified in the same run: a
+genuine Ctrl+V paste of indented code in the editor (browser tooling
+cannot perform a real clipboard paste — needs md's hands for ~30
+seconds).

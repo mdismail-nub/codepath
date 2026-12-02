@@ -14,6 +14,8 @@ Judge0 behind a Vercel serverless function.
 - Participant dashboard with live stats from Firestore (solved, submissions, acceptance rate)
 - Problem library with search, difficulty, and topic filters
 - Contest listing and detail pages with a working join button
+- Dedicated contestant workspace (`/contests/:id/workspace`): problem sidebar with per-problem status (Not attempted / Attempted / Accepted), full problem statement, Monaco editor with Run/Submit, live countdown from the server clock, live ICPC standings, and a My submissions tab — read-only for admins and after the contest ends
+- Live ICPC standings computed server-side by the judge function after every judged contest submission (`contestStandings/{contestId}`), with per-contest scoring configuration (ICPC with 20 penalty minutes per wrong submission, compilation errors excluded by default; or points mode)
 - Complete contest management: multi-step creation wizard (details, schedule in Asia/Dhaka, problems, access), problem assignment with letters/points/order/unlock times, draft/publish/cancel/start/end controls with confirmations, per-contest admin dashboard with live leaderboard and submissions monitor, participant management (search, details, remove, CSV export), and invitation links with optional access codes (hash-only storage)
 - Private contests: hidden from the public list, locked behind an access code or password until unlocked; registration deadlines and duplicate-join prevention
 - Problem detail pages with full statement, sample test cases, limits, and a Monaco code editor with Run (samples) and Submit (hidden suite) — real verdicts from the judge
@@ -141,6 +143,57 @@ anything (details, root causes, and the live regression checklist are in
    clipboard paste — typing leading spaces after an auto-indent stacks
    them, which no configuration can fix without disabling auto-indent.
    The live regression test must use a real paste.
+
+### Contestant workspace — Prompt 5 (2026-12-03)
+
+The participant experience during a contest (full details and the
+local verification results are in `VERIFICATION.md` under
+"Prompt 5"):
+
+- **Workspace** (`/contests/:id/workspace`): left sidebar with the
+  problem list A–D and per-problem status, main statement (I/O
+  format, constraints, samples), Monaco editor with language select,
+  Run and Submit, and a top bar with the contest name, live
+  countdown, Standings, My submissions, and Exit. Responsive — the
+  sidebar becomes a horizontal problem picker on small screens.
+  Not-joined participants are redirected to the overview; admins get
+  a read-only view; before the start the editor is locked; after the
+  end the workspace is read-only with the final standings.
+- **Countdown from the server clock.** A single HEAD request reads
+  the server's `Date` header and caches the offset
+  (`src/lib/clock.ts`); the countdown display is server-aligned.
+  Enforcement is server-side: the judge function rejects contest
+  submissions before the start (403) and after the end (410), and
+  the Firestore rules enforce the same window on submission
+  creation. A skewed local clock can neither submit early nor late.
+- **Live ICPC standings.** The judge recomputes a
+  `contestStandings/{contestId}` document after every judged contest
+  submission and clients subscribe live. Scoring is ICPC by default:
+  penalty = minutes from start to the first Accepted submission +
+  20 minutes per wrong submission before it; unsolved problems add
+  no penalty; rank by solved count, then penalty. **Compilation
+  errors add no penalty by default** (ACM ICPC convention;
+  configurable per contest). Points mode remains available.
+  Standings are server-side because the rules deliberately deny
+  reading other participants' submissions — no client could compute
+  the leaderboard, and the old client-side version could only show
+  the viewer their own points. The standings rows carry only name,
+  username, solved count, penalty, and per-problem cells.
+- **Scoring is configurable per contest** (wizard Details step):
+  ICPC or points, penalty minutes per wrong submission, and whether
+  compilation errors count toward penalty.
+- **Participant-scoped counts everywhere.** Only submissions by
+  registered participants, for the contest's problems, inside
+  `[startAt, endAt]` count toward standings and admin dashboard
+  statistics. This fixes the Prompt 4.1 live-check finding where a
+  submission made before a test contest was created counted in its
+  totals.
+- **Contestant profile** (`/profile`): contest history with rank,
+  solved count, and total penalty per contest, plus the existing
+  submission statistics.
+- **Deploy order: publish `firestore.rules` before (or with) the
+  code** — the standings reads and the submission guard depend on
+  the new rules. Old code + new rules is safe.
 
 ### Judge engine
 

@@ -50,12 +50,27 @@ service cloud.firestore {
      * caller must be a registered participant and the contest must be
      * running right now, compared against the server clock
      * (request.time). Fails closed on any missing document or field.
+     *
+     * NOTE: Firestore rules functions contain only `let` bindings and a
+     * single `return` expression — there are no `if` statements, and a
+     * path interpolation `$(...)` takes a single variable, not an
+     * expression. The participant document id is therefore built in a
+     * `let` binding first, then interpolated.
      */
     function contestSubmissionAllowed(data) {
-      if (!('contestId' in data) || data.contestId == null) return true;
-      if (!(data.contestId is string)) return false;
-      let contestId = data.contestId;
-      if (!exists(/databases/$(database)/documents/contestParticipants/$(contestId + '_' + request.auth.uid))) return false;
+      let contestId = data.get('contestId', null);
+      return contestId == null
+        || (contestId is string
+            && isRegisteredParticipant(contestId)
+            && contestIsRunning(contestId));
+    }
+
+    function isRegisteredParticipant(contestId) {
+      let docId = contestId + '_' + request.auth.uid;
+      return exists(/databases/$(database)/documents/contestParticipants/$(docId));
+    }
+
+    function contestIsRunning(contestId) {
       let contest = get(/databases/$(database)/documents/contests/$(contestId)).data;
       let startAt = contest.get('startAt', null);
       let endAt = contest.get('endAt', null);
@@ -159,8 +174,7 @@ service cloud.firestore {
     match /contestStandings/{contestId} {
       allow read: if isAdmin()
         || isPublicContest(contestId)
-        || (isSignedIn()
-            && exists(/databases/$(database)/documents/contestParticipants/$(contestId + '_' + request.auth.uid)));
+        || (isSignedIn() && isRegisteredParticipant(contestId));
       allow create, update, delete: if isAdmin();
     }
 
