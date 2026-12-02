@@ -4,13 +4,18 @@ import { ButtonLink } from '../components/Button'
 import { ContestCard, ProblemCard } from '../components/Cards'
 import { ConfigNotice } from '../components/ConfigNotice'
 import { isFirebaseConfigured } from '../lib/firebase'
-import { countDocuments, fetchContests, fetchProblems } from '../lib/queries'
+import { countDocuments, countPublishedProblems, fetchContests, fetchProblems } from '../lib/queries'
 import type { Contest, Problem } from '../lib/types'
 import { StatCard, Spinner } from '../components/StatCard'
 
 export function LandingPage() {
   const [loading, setLoading] = useState(isFirebaseConfigured)
-  const [stats, setStats] = useState({ users: 0, problems: 0, contests: 0, submissions: 0 })
+  const [stats, setStats] = useState<{
+    users: number | null
+    problems: number | null
+    contests: number | null
+    submissions: number | null
+  }>({ users: null, problems: null, contests: null, submissions: null })
   const [problems, setProblems] = useState<Problem[]>([])
   const [contests, setContests] = useState<Contest[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -20,14 +25,18 @@ export function LandingPage() {
     let cancelled = false
     async function load() {
       try {
+        // Each piece loads independently. Visitor-visible counts (users,
+        // submissions) are protected by the Firestore rules, so they resolve
+        // to null for signed-out visitors and render as "—" instead of
+        // failing the whole page. Problems and contests are public.
         const [users, problemsCount, contestsCount, submissionsCount, allProblems, allContests] =
           await Promise.all([
-            countDocuments('users'),
-            countDocuments('problems'),
-            countDocuments('contests'),
-            countDocuments('submissions'),
-            fetchProblems(),
-            fetchContests(),
+            countDocuments('users').catch(() => null),
+            countPublishedProblems().catch(() => null),
+            countDocuments('contests').catch(() => null),
+            countDocuments('submissions').catch(() => null),
+            fetchProblems().catch(() => [] as Problem[]),
+            fetchContests().catch(() => [] as Contest[]),
           ])
         if (cancelled) return
         setStats({
@@ -94,10 +103,10 @@ export function LandingPage() {
             <Spinner label="Loading platform statistics…" />
           ) : (
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              <StatCard label="Registered users" value={String(stats.users)} sub="Coders on CodePath" />
-              <StatCard label="Problems" value={String(stats.problems)} sub="Across all difficulties" />
-              <StatCard label="Contests" value={String(stats.contests)} sub="Hosted on the platform" />
-              <StatCard label="Submissions" value={String(stats.submissions)} sub="And counting" />
+              <StatCard label="Registered users" value={stats.users === null ? '—' : String(stats.users)} sub="Coders on CodePath" />
+              <StatCard label="Problems" value={stats.problems === null ? '—' : String(stats.problems)} sub="Across all difficulties" />
+              <StatCard label="Contests" value={stats.contests === null ? '—' : String(stats.contests)} sub="Hosted on the platform" />
+              <StatCard label="Submissions" value={stats.submissions === null ? '—' : String(stats.submissions)} sub="And counting" />
             </div>
           )}
           {!isFirebaseConfigured && (

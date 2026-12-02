@@ -223,3 +223,23 @@ re-run; no action beyond that is needed.
 - Still open: UI-level browser check of library search/filter/sort/pagination,
   detail rendering, and admin forms in the browser — needs a public URL
   (deploy) or a local dev run in a browser that can reach this machine.
+
+## Dashboard bug found by live UI check (2026-12-02) — FIXED
+
+- Symptom (found in the browser click-through): participant dashboard showed
+  "Could not load your dashboard. Please try again later." with all stats 0,
+  for every signed-in user; landing stats stayed on "Loading…".
+- Root cause: `fetchUserSubmissions` combined `where(userId)` with
+  `orderBy(createdAt)`, which needs a composite Firestore index that did not
+  exist. The query threw, `Promise.all` in DashboardPage rejected, and the
+  whole dashboard errored. The landing page had the same all-or-nothing
+  shape, and its user/submission counts are denied for signed-out visitors
+  by the rules, so it failed for visitors too.
+- Fix: `fetchUserSubmissions` now fetches with the single-field filter and
+  sorts newest-first client-side (no composite index needed); DashboardPage
+  and LandingPage load each section independently with per-query fallbacks
+  (a failed section no longer blanks the page); landing counts unavailable
+  counts as "—"; problems are counted through the published-only filter.
+- `npm run verify-dashboard` (new): **11/11 checks passed** — dashboard
+  queries as admin and as a throwaway participant, landing public queries
+  signed out (8 problems, 4 contests), user count correctly denied.

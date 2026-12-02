@@ -71,6 +71,18 @@ export async function countDocuments(collectionName: string): Promise<number> {
 }
 
 /**
+ * Published-problem count. The unfiltered count is denied for visitors by
+ * the rules (drafts are not publicly readable), so the landing page counts
+ * through the same status filter the public library query uses.
+ */
+export async function countPublishedProblems(): Promise<number> {
+  const snapshot = await getCountFromServer(
+    query(collection(db, 'problems'), where('status', '==', 'published')),
+  )
+  return snapshot.data().count
+}
+
+/**
  * Published problems only — the view every participant (and signed-out
  * visitor) is allowed to see. The status filter matches the Firestore rule
  * (`resource.data.status == 'published'`), so the query is permitted.
@@ -147,15 +159,16 @@ export async function fetchContests(): Promise<Contest[]> {
 }
 
 export async function fetchUserSubmissions(userId: string, max = 10): Promise<Submission[]> {
+  // No orderBy here on purpose: where(userId) + orderBy(createdAt) needs a
+  // composite index, and a missing index made the whole dashboard fail.
+  // Fetch the user's submissions (single-field filter needs no index) and
+  // sort newest-first client-side, matching the note at the top of this file.
   const snapshot = await getDocs(
-    query(
-      collection(db, 'submissions'),
-      where('userId', '==', userId),
-      orderBy('createdAt', 'desc'),
-      limit(max),
-    ),
+    query(collection(db, 'submissions'), where('userId', '==', userId)),
   )
-  return snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }) as Submission)
+  const all = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }) as Submission)
+  all.sort((a, b) => (b.createdAt?.toMillis() ?? 0) - (a.createdAt?.toMillis() ?? 0))
+  return all.slice(0, max)
 }
 
 /** Participant dashboard stats, derived from the user's own submissions. */

@@ -37,19 +37,26 @@ export function DashboardPage() {
     let cancelled = false
     async function load() {
       try {
+        // Load each section independently: one failing query (e.g. a
+        // permissions or index problem) must not blank the whole dashboard.
         const [userStats, submissions, allContests, allProblems] = await Promise.all([
-          fetchUserStats(uid),
-          fetchUserSubmissions(uid, 5),
-          fetchContests(),
-          fetchProblems(),
+          fetchUserStats(uid).catch(() => null),
+          fetchUserSubmissions(uid, 5).catch(() => null),
+          fetchContests().catch(() => [] as Contest[]),
+          fetchProblems().catch(() => [] as Problem[]),
         ])
         if (cancelled) return
-        setStats(userStats)
-        setRecent(submissions)
-        setContests(allContests.filter((c) => c.status !== 'ended').slice(0, 3))
+        if (userStats === null && submissions === null) {
+          setError('Could not load your dashboard. Please try again later.')
+        }
+        if (userStats) setStats(userStats)
+        if (submissions) {
+          setRecent(submissions)
+        }
         const solved = new Set(
-          submissions.filter((s) => s.status === 'accepted').map((s) => s.problemId),
+          (submissions ?? []).filter((s) => s.status === 'accepted').map((s) => s.problemId),
         )
+        setContests(allContests.filter((c) => c.status !== 'ended').slice(0, 3))
         setRecommended(
           allProblems.filter((p) => !solved.has(p.id)).slice(0, 3),
         )
