@@ -43,6 +43,26 @@ service cloud.firestore {
         && contest.get('visibility', null) == 'public';
     }
 
+    /**
+     * True when a submission document may be created with a `contestId`
+     * field (Prompt 5). No contestId (or a null one) means a plain
+     * problem-page submission — always allowed. With a contestId, the
+     * caller must be a registered participant and the contest must be
+     * running right now, compared against the server clock
+     * (request.time). Fails closed on any missing document or field.
+     */
+    function contestSubmissionAllowed(data) {
+      if (!('contestId' in data) || data.contestId == null) return true;
+      if (!(data.contestId is string)) return false;
+      let contestId = data.contestId;
+      if (!exists(/databases/$(database)/documents/contestParticipants/$(contestId + '_' + request.auth.uid))) return false;
+      let contest = get(/databases/$(database)/documents/contests/$(contestId)).data;
+      let startAt = contest.get('startAt', null);
+      let endAt = contest.get('endAt', null);
+      return startAt != null && endAt != null
+        && startAt <= request.time && request.time < endAt;
+    }
+
     // --- Users -------------------------------------------------------------
     match /users/{userId} {
       // Anyone signed in can read public profile info.
@@ -125,6 +145,25 @@ service cloud.firestore {
       allow update: if isAdmin();
     }
 
+    // --- Contest standings (Prompt 5) ------------------------------------
+    // Server-computed leaderboard, one document per contest at
+    // contestStandings/{contestId}. Participants cannot read each other's
+    // submissions (the rules below deny it — submission code would leak),
+    // so the full leaderboard cannot be computed in the browser; the
+    // judge function rewrites this document after every judged contest
+    // submission instead. The rows carry only names, solved counts,
+    // penalties and per-problem cells — no code, no emails.
+    // Read: admins, anyone for a published public contest, or a
+    // registered participant of that contest. Write: admins only (the
+    // judge service user is an admin).
+    match /contestStandings/{contestId} {
+      allow read: if isAdmin()
+        || isPublicContest(contestId)
+        || (isSignedIn()
+            && exists(/databases/$(database)/documents/contestParticipants/$(contestId + '_' + request.auth.uid)));
+      allow create, update, delete: if isAdmin();
+    }
+
     // --- Submissions -------------------------------------------------------
     match /submissions/{submissionId} {
       // A submission is readable by its owner and by admins.
@@ -133,9 +172,17 @@ service cloud.firestore {
       // Participants submit only as themselves. `verdict` and `status` are
       // set by the platform, not the client — clients may only create a
       // submission in the "pending" state.
+      // Contest submissions (a `contestId` field is present) are gated on
+      // server time: the caller must be a registered participant and the
+      // contest must be running right now (request.time is the server
+      // clock). This is the rules-side half of the end-of-contest
+      // enforcement — the judge function checks the same window before
+      // judging. Plain problem-page submissions carry no contestId and
+      // are unaffected.
       allow create: if isSignedIn()
         && request.resource.data.userId == request.auth.uid
-        && request.resource.data.status == 'pending';
+        && request.resource.data.status == 'pending'
+        && contestSubmissionAllowed(request.resource.data);
       allow update, delete: if isAdmin();
     }
 

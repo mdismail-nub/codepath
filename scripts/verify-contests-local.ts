@@ -20,6 +20,10 @@
  *       (duplicates counted once), submission-chunk splitting for the
  *       admin dashboard listeners, and the editor options that keep
  *       pasted code verbatim while Enter keeps auto-indenting.
+ *   (h) Prompt 5 scoring — the ICPC engine (penalty math, compilation
+ *       errors not adding penalty by default, per-problem cells,
+ *       participant + window scoping, ranking, points-mode parity with
+ *       the old leaderboard) and the server-clock offset.
  *
  * Run:  npx tsx scripts/verify-contests-local.ts
  * (invoked by `npm run verify-contests`.)
@@ -56,6 +60,14 @@ import {
   formatDhaka,
   toDatetimeLocalDhaka,
 } from '../src/lib/time.ts'
+import { serverClockOffsetMs } from '../src/lib/clock.ts'
+import {
+  computeStandings,
+  describeScoring,
+  problemAttemptStatus,
+  scoringConfigFor,
+  DEFAULT_SCORING,
+} from '../src/lib/scoring.ts'
 import type { Timestamp } from 'firebase/firestore'
 
 let passed = 0
@@ -405,6 +417,212 @@ for (const [key, expectedTabSize] of [
     `tabSize=${String(opts.tabSize)}`,
   )
 }
+
+// --- (h) Prompt 5: ICPC scoring, per-problem cells, server clock -----
+// Shared fixture with scripts/verify-judge-local.ts (the judge function's
+// buildStandingsRows must produce the same rows from the same input).
+const P5 = Date.UTC(2026, 11, 3, 4, 0, 0) // contest start (10:00 Dhaka)
+const P5_END = P5 + 2 * HOUR
+const scoringProblems = [
+  { problemId: 'p1', letter: 'A', points: 100, order: 0, availableAt: null },
+  { problemId: 'p2', letter: 'B', points: 200, order: 1, availableAt: null },
+]
+const scoringParticipants = [
+  { userId: 'u1', displayName: 'Alice' },
+  { userId: 'u2', displayName: 'Bob' },
+  { userId: 'u3', displayName: 'Carol' },
+  { userId: 'u4', displayName: 'Dave' },
+]
+const scoringSubmissions = [
+  // Alice: WA on A at +5m, AC on A at +10m, AC on B at +20m.
+  { userId: 'u1', problemId: 'p1', status: 'wrong-answer', createdAtMs: P5 + 5 * 60_000 },
+  { userId: 'u1', problemId: 'p1', status: 'accepted', createdAtMs: P5 + 10 * 60_000 },
+  { userId: 'u1', problemId: 'p2', status: 'accepted', createdAtMs: P5 + 20 * 60_000 },
+  // Bob: compilation error on A at +3m, AC on A at +8m.
+  { userId: 'u2', problemId: 'p1', status: 'compilation-error', createdAtMs: P5 + 3 * 60_000 },
+  { userId: 'u2', problemId: 'p1', status: 'accepted', createdAtMs: P5 + 8 * 60_000 },
+  // Carol: WA on A at +15m, never solves.
+  { userId: 'u3', problemId: 'p1', status: 'wrong-answer', createdAtMs: P5 + 15 * 60_000 },
+  // Dave: AC on A BEFORE the contest (ignored), then WA + AC on B.
+  { userId: 'u4', problemId: 'p1', status: 'accepted', createdAtMs: P5 - 5 * 60_000 },
+  { userId: 'u4', problemId: 'p2', status: 'wrong-answer', createdAtMs: P5 + 30 * 60_000 },
+  { userId: 'u4', problemId: 'p2', status: 'accepted', createdAtMs: P5 + 40 * 60_000 },
+  // A non-participant's Accepted — must never count.
+  { userId: 'u9', problemId: 'p1', status: 'accepted', createdAtMs: P5 + 12 * 60_000 },
+]
+const icpcRows = computeStandings({
+  problems: scoringProblems,
+  participants: scoringParticipants,
+  submissions: scoringSubmissions,
+  startMs: P5,
+  endMs: P5_END,
+  config: DEFAULT_SCORING,
+})
+const rowOf = (userId: string) => icpcRows.find((r) => r.userId === userId)
+check(
+  'icpc: Alice solves 2, penalty (10+20) + 20 = 50, points 300',
+  rowOf('u1')?.solvedCount === 2 &&
+    rowOf('u1')?.penaltyMinutes === 50 &&
+    rowOf('u1')?.points === 300,
+  JSON.stringify({ solved: rowOf('u1')?.solvedCount, penalty: rowOf('u1')?.penaltyMinutes }),
+)
+check(
+  'icpc: compilation error marks attempted but adds NO penalty (Bob 8, not 28)',
+  rowOf('u2')?.solvedCount === 1 && rowOf('u2')?.penaltyMinutes === 8,
+  JSON.stringify({ penalty: rowOf('u2')?.penaltyMinutes }),
+)
+check(
+  'icpc: unsolved problems add no penalty (Carol 0 solved, 0 penalty)',
+  rowOf('u3')?.solvedCount === 0 && rowOf('u3')?.penaltyMinutes === 0,
+)
+check(
+  'icpc: pre-contest Accepted ignored; Dave solves B only, penalty 40+20 = 60',
+  rowOf('u4')?.solvedCount === 1 && rowOf('u4')?.penaltyMinutes === 60,
+  JSON.stringify({ solved: rowOf('u4')?.solvedCount, penalty: rowOf('u4')?.penaltyMinutes }),
+)
+check(
+  'icpc: ranking is solved desc, then penalty asc (Alice > Bob > Dave > Carol)',
+  icpcRows.map((r) => r.userId).join(',') === 'u1,u2,u4,u3',
+  icpcRows.map((r) => `${r.displayName}:${r.solvedCount}/${r.penaltyMinutes}`).join(', '),
+)
+check(
+  'icpc: per-problem cell — Alice A solved, 1 attempt, 1 wrong before AC, 10m',
+  (() => {
+    const cell = rowOf('u1')?.problems.p1
+    return (
+      cell?.status === 'solved' &&
+      cell?.attempts === 1 &&
+      cell?.wrongBeforeAc === 1 &&
+      cell?.acMinutes === 10
+    )
+  })(),
+  JSON.stringify(rowOf('u1')?.problems.p1),
+)
+check(
+  'icpc: per-problem cell — Bob A solved, 1 attempt (the CE), 0 wrong before AC, 8m',
+  (() => {
+    const cell = rowOf('u2')?.problems.p1
+    return (
+      cell?.status === 'solved' &&
+      cell?.attempts === 1 &&
+      cell?.wrongBeforeAc === 0 &&
+      cell?.acMinutes === 8
+    )
+  })(),
+  JSON.stringify(rowOf('u2')?.problems.p1),
+)
+check(
+  'icpc: per-problem cell — Carol A attempted, 1 attempt, unsolved',
+  (() => {
+    const cell = rowOf('u3')?.problems.p1
+    return cell?.status === 'attempted' && cell?.attempts === 1 && cell?.acMinutes === null
+  })(),
+  JSON.stringify(rowOf('u3')?.problems.p1),
+)
+check(
+  'icpc: non-participant submissions never create a row',
+  icpcRows.length === 4 && rowOf('u9') === undefined,
+)
+const cePenaltyRows = computeStandings({
+  problems: scoringProblems,
+  participants: scoringParticipants,
+  submissions: scoringSubmissions,
+  startMs: P5,
+  endMs: P5_END,
+  config: { ...DEFAULT_SCORING, compileErrorCountsAsPenalty: true },
+})
+check(
+  'icpc: opting in makes a compilation error add penalty (Bob 8 → 28)',
+  cePenaltyRows.find((r) => r.userId === 'u2')?.penaltyMinutes === 28,
+)
+const pointsRows = computeStandings({
+  problems: scoringProblems,
+  participants: scoringParticipants,
+  submissions: scoringSubmissions,
+  startMs: P5,
+  endMs: P5_END,
+  config: { ...DEFAULT_SCORING, type: 'points' },
+})
+check(
+  'points: ranking is points desc (Alice 300 > Dave 200 > Bob 100 > Carol 0)',
+  pointsRows.map((r) => r.userId).join(',') === 'u1,u4,u2,u3' &&
+    pointsRows.map((r) => r.points).join(',') === '300,200,100,0',
+  pointsRows.map((r) => `${r.displayName}:${r.points}`).join(', '),
+)
+const oldBoard = computeLeaderboard(
+  scoringProblems,
+  scoringSubmissions,
+  scoringParticipants,
+  P5,
+  P5_END,
+)
+check(
+  'points: the old computeLeaderboard agrees with the engine (same order + points)',
+  oldBoard.map((r) => r.userId).join(',') === pointsRows.map((r) => r.userId).join(',') &&
+    oldBoard.map((r) => r.points).join(',') === pointsRows.map((r) => r.points).join(','),
+)
+check(
+  'scoring: absent config defaults to ICPC, 20 penalty minutes',
+  (() => {
+    const config = scoringConfigFor({})
+    return (
+      config.type === 'icpc' &&
+      config.penaltyPerWrongMinutes === 20 &&
+      config.compileErrorCountsAsPenalty === false
+    )
+  })(),
+)
+check(
+  'scoring: points type is preserved, bad penalty falls back to 20',
+  (() => {
+    const config = scoringConfigFor({
+      scoring: { type: 'points', penaltyPerWrongMinutes: -5, compileErrorCountsAsPenalty: true },
+    })
+    return config.type === 'points' && config.penaltyPerWrongMinutes === 20
+  })(),
+)
+check(
+  'scoring: ICPC description states the rule',
+  describeScoring(DEFAULT_SCORING).includes('20 minutes') &&
+    describeScoring(DEFAULT_SCORING).includes('ICPC'),
+)
+check(
+  'scoring: points description states the rule',
+  describeScoring({ ...DEFAULT_SCORING, type: 'points' }).includes('points'),
+)
+check(
+  'attempt status: per-user — Alice A accepted',
+  problemAttemptStatus(
+    scoringSubmissions.filter((s) => s.userId === 'u1'),
+    'p1',
+    P5,
+    P5_END,
+  ) === 'accepted',
+)
+check(
+  'attempt status: per-user — Carol A attempted, Carol B not attempted',
+  problemAttemptStatus(
+    scoringSubmissions.filter((s) => s.userId === 'u3'),
+    'p1',
+    P5,
+    P5_END,
+  ) === 'attempted' &&
+    problemAttemptStatus(
+      scoringSubmissions.filter((s) => s.userId === 'u3'),
+      'p2',
+      P5,
+      P5_END,
+    ) === 'not-attempted',
+)
+check(
+  'clock: offset is server time minus client time',
+  serverClockOffsetMs(1_000_000, 999_000) === 1000 &&
+    serverClockOffsetMs(1_000_000, 1_002_500) === -2500,
+)
+check(
+  'clock: non-finite inputs fall back to 0',
+  serverClockOffsetMs(Number.NaN, 1000) === 0 && serverClockOffsetMs(1000, Number.NaN) === 0,
+)
 
 // --- Summary ---------------------------------------------------------------
 console.log(`\n${passed} passed, ${failed} failed`)

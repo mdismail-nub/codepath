@@ -76,6 +76,11 @@ export interface JudgeRequest {
   source: string
   mode: 'run' | 'submit'
   submissionId?: string
+  /** Contest the submission belongs to, when submitted from the contest
+   *  workspace. The judge function validates it (contest exists, problem
+   *  is in it, caller is registered, contest is running) and recomputes
+   *  that contest's standings after judging. */
+  contestId?: string
 }
 
 export class JudgeError extends Error {

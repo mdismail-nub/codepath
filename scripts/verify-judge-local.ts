@@ -27,11 +27,13 @@
  */
 import { createSign, generateKeyPairSync, type KeyObject } from 'node:crypto'
 import {
+  buildStandingsRows,
   buildSubmitPayload,
   judge0ToVerdict,
   LANGUAGES,
   outputsMatch,
   runOneCaseJudge0,
+  validateContestSubmission,
   verifyJwtWithJwks,
 } from '../api/judge/run.ts'
 
@@ -459,10 +461,133 @@ function testSubmitPayloadShape() {
   )
 }
 
+function testContestStandings() {
+  console.log('--- contest standings (Prompt 5, judge-side mirror) ---')
+  // Same fixture as scripts/verify-contests-local.ts section (h): the
+  // judge function's buildStandingsRows must produce the same rows as
+  // the client-side engine in src/lib/scoring.ts.
+  const HOUR = 3_600_000
+  const P5 = Date.UTC(2026, 11, 3, 4, 0, 0)
+  const P5_END = P5 + 2 * HOUR
+  const problems = [
+    { problemId: 'p1', letter: 'A', points: 100 },
+    { problemId: 'p2', letter: 'B', points: 200 },
+  ]
+  const participants = [
+    { userId: 'u1', displayName: 'Alice' },
+    { userId: 'u2', displayName: 'Bob' },
+    { userId: 'u3', displayName: 'Carol' },
+    { userId: 'u4', displayName: 'Dave' },
+  ]
+  const submissions = [
+    { userId: 'u1', problemId: 'p1', status: 'wrong-answer', createdAtMs: P5 + 5 * 60_000 },
+    { userId: 'u1', problemId: 'p1', status: 'accepted', createdAtMs: P5 + 10 * 60_000 },
+    { userId: 'u1', problemId: 'p2', status: 'accepted', createdAtMs: P5 + 20 * 60_000 },
+    { userId: 'u2', problemId: 'p1', status: 'compilation-error', createdAtMs: P5 + 3 * 60_000 },
+    { userId: 'u2', problemId: 'p1', status: 'accepted', createdAtMs: P5 + 8 * 60_000 },
+    { userId: 'u3', problemId: 'p1', status: 'wrong-answer', createdAtMs: P5 + 15 * 60_000 },
+    { userId: 'u4', problemId: 'p1', status: 'accepted', createdAtMs: P5 - 5 * 60_000 },
+    { userId: 'u4', problemId: 'p2', status: 'wrong-answer', createdAtMs: P5 + 30 * 60_000 },
+    { userId: 'u4', problemId: 'p2', status: 'accepted', createdAtMs: P5 + 40 * 60_000 },
+    { userId: 'u9', problemId: 'p1', status: 'accepted', createdAtMs: P5 + 12 * 60_000 },
+  ]
+  const config = {
+    type: 'icpc' as const,
+    penaltyPerWrongMinutes: 20,
+    compileErrorCountsAsPenalty: false,
+  }
+  const rows = buildStandingsRows({
+    problems,
+    participants,
+    submissions,
+    startMs: P5,
+    endMs: P5_END,
+    config,
+  })
+  const rowOf = (userId: string) => rows.find((r) => r.userId === userId)
+  check(
+    'standings (judge): Alice 2 solved, penalty 50',
+    rowOf('u1')?.solvedCount === 2 && rowOf('u1')?.penaltyMinutes === 50,
+    JSON.stringify({ solved: rowOf('u1')?.solvedCount, penalty: rowOf('u1')?.penaltyMinutes }),
+  )
+  check(
+    'standings (judge): Bob penalty 8 — compilation error adds none',
+    rowOf('u2')?.penaltyMinutes === 8,
+  )
+  check(
+    'standings (judge): ranking Alice > Bob > Dave > Carol',
+    rows.map((r) => r.userId).join(',') === 'u1,u2,u4,u3',
+    rows.map((r) => `${r.displayName}:${r.solvedCount}/${r.penaltyMinutes}`).join(', '),
+  )
+  check(
+    'standings (judge): non-participant never gets a row',
+    rows.length === 4 && rowOf('u9') === undefined,
+  )
+  check(
+    'standings (judge): Alice A cell solved, 1 attempt, 1 wrong before AC, 10m',
+    (() => {
+      const cell = rowOf('u1')?.problems.p1
+      return (
+        cell?.status === 'solved' &&
+        cell?.attempts === 1 &&
+        cell?.wrongBeforeAc === 1 &&
+        cell?.acMinutes === 10
+      )
+    })(),
+  )
+  const pointsRows = buildStandingsRows({
+    problems,
+    participants,
+    submissions,
+    startMs: P5,
+    endMs: P5_END,
+    config: { ...config, type: 'points' },
+  })
+  check(
+    'standings (judge): points mode ranks Alice 300 > Dave 200 > Bob 100',
+    pointsRows.map((r) => r.userId).join(',') === 'u1,u4,u2,u3',
+  )
+
+  // Contest-submission gate.
+  const gate = (
+    contest: Parameters<typeof validateContestSubmission>[0]['contest'],
+    problemId: string,
+    participantExists: boolean,
+    nowMs: number,
+  ) => validateContestSubmission({ contest, problemId, participantExists, nowMs })
+  const liveContest = { problemIds: ['p1', 'p2'], startMs: P5, endMs: P5_END }
+  check('gate: missing contest → 404', gate(null, 'p1', true, P5 + 60_000)?.status === 404)
+  check(
+    'gate: problem not in contest → 400',
+    gate(liveContest, 'p9', true, P5 + 60_000)?.status === 400,
+  )
+  check(
+    'gate: before start → 403',
+    gate(liveContest, 'p1', true, P5 - 1000)?.status === 403,
+  )
+  check(
+    'gate: after end → 410',
+    gate(liveContest, 'p1', true, P5_END)?.status === 410,
+  )
+  check(
+    'gate: not registered → 403',
+    gate(liveContest, 'p1', false, P5 + 60_000)?.status === 403,
+  )
+  check(
+    'gate: running + registered + problem in contest → allowed',
+    gate(liveContest, 'p1', true, P5 + 60_000) === null,
+  )
+  check(
+    'gate: one millisecond before end is still allowed',
+    gate(liveContest, 'p1', true, P5_END - 1) === null,
+  )
+}
+
 async function main() {
   testOfflineVerifier()
   testVerdictMapping()
   testSubmitPayloadShape()
+  testContestStandings()
   await testJudge0()
 
   console.log(`\n${passed}/${passed + failed} checks passed`)

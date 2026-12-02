@@ -7,8 +7,16 @@
 //
 // Security model — hidden test cases never leave the server:
 //   * The CLIENT only ever sends { problemId, languageKey, source, mode,
-//     submissionId, idToken }. It never sends test cases and never receives
-//     hidden ones.
+//     submissionId, contestId, idToken }. It never sends test cases and
+//     never receives hidden ones.
+//   * Contest submissions (contestId set) are gated server-side: the
+//     contest must exist, contain the problem, be running right now
+//     (server time), and the caller must be registered — a submission
+//     after the contest ends is rejected before any judging. After a
+//     judged contest submission, the function recomputes the contest's
+//     standings document (contestStandings/{contestId}), which is the
+//     only way participants can see the full live leaderboard (they
+//     cannot read each other's submissions — the rules deny it).
 //   * The function verifies the caller's Firebase ID token OFFLINE: the
 //     RS256 signature is checked locally against Google's public JWKS
 //     (fetched once per process and cached), plus iss / aud / exp checks.
@@ -373,10 +381,21 @@ function decodeDoc(doc: { fields?: Record<string, FirestoreValue> }): Record<str
   return out
 }
 function encodeValue(value: unknown): FirestoreValue {
+  if (value === null || value === undefined) return { nullValue: null }
   if (typeof value === 'string') return { stringValue: value }
   if (typeof value === 'number') return { integerValue: String(Math.trunc(value)) }
   if (typeof value === 'boolean') return { booleanValue: value }
   if (value instanceof Date) return { timestampValue: value.toISOString() }
+  if (Array.isArray(value)) {
+    return { arrayValue: { values: value.map(encodeValue) } }
+  }
+  if (typeof value === 'object') {
+    const fields: Record<string, FirestoreValue> = {}
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      fields[k] = encodeValue(v)
+    }
+    return { mapValue: { fields } }
+  }
   return { stringValue: String(value) }
 }
 
@@ -411,10 +430,34 @@ async function firestoreList(
   return (data.documents ?? []).map(decodeDoc)
 }
 
-async function firestorePatchSubmission(
+/**
+ * Structured query (runQuery) — the only way to list documents by a
+ * field filter over REST. Returns the decoded documents (no ids — the
+ * fields carry everything the standings recompute needs).
+ */
+async function firestoreRunQuery(
   projectId: string,
   token: string,
-  submissionId: string,
+  structuredQuery: Record<string, unknown>,
+): Promise<Array<Record<string, unknown>>> {
+  const res = await fetch(`${firestoreBase(projectId)}:runQuery`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ structuredQuery }),
+  })
+  if (!res.ok) throw new Error(`Firestore query failed (${res.status}).`)
+  const data = (await res.json()) as Array<{
+    document?: { name?: string; fields?: Record<string, FirestoreValue> }
+  }>
+  return data
+    .filter((r) => r.document)
+    .map((r) => decodeDoc(r.document as { fields?: Record<string, FirestoreValue> }))
+}
+
+async function firestorePatchDocument(
+  projectId: string,
+  token: string,
+  path: string,
   fields: Record<string, unknown>,
 ): Promise<void> {
   const params = new URLSearchParams()
@@ -424,14 +467,14 @@ async function firestorePatchSubmission(
     bodyFields[key] = encodeValue(value)
   }
   const res = await fetch(
-    `${firestoreBase(projectId)}/submissions/${encodeURIComponent(submissionId)}?${params.toString()}`,
+    `${firestoreBase(projectId)}/${path}?${params.toString()}`,
     {
       method: 'PATCH',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ fields: bodyFields }),
     },
   )
-  if (!res.ok) throw new Error(`Failed to update submission (${res.status}).`)
+  if (!res.ok) throw new Error(`Failed to update document (${res.status}).`)
 }
 
 // --- Judge0 client ---------------------------------------------------------
@@ -553,7 +596,7 @@ export default async function handler(req: any, res: any): Promise<void> {
         return
       }
     }
-    const { problemId, languageKey, source, mode, submissionId, idToken } = body as Record<
+    const { problemId, languageKey, source, mode, submissionId, idToken, contestId } = body as Record<
       string,
       unknown
     >
@@ -613,6 +656,14 @@ export default async function handler(req: any, res: any): Promise<void> {
         send(400, { error: 'Submit mode requires a valid submissionId.' })
         return
       }
+    }
+    if (
+      typeof contestId === 'string' &&
+      contestId.length > 0 &&
+      !/^[A-Za-z0-9_-]{1,64}$/.test(contestId)
+    ) {
+      send(400, { error: 'A valid contestId is required.' })
+      return
     }
     if (!judgeEmail || !judgePassword) {
       send(503, {
@@ -686,6 +737,9 @@ export default async function handler(req: any, res: any): Promise<void> {
     }
 
     // Submit mode: the submission must exist and belong to the caller.
+    // `contestForStandings` keeps the contest document for the standings
+    // recompute after a successful judgement (see below).
+    let contestForStandings: { id: string; data: Record<string, unknown> } | null = null
     if (mode === 'submit') {
       let submission: Record<string, unknown>
       try {
@@ -711,6 +765,82 @@ export default async function handler(req: any, res: any): Promise<void> {
         send(400, { error: 'Submission does not belong to this problem.' })
         return
       }
+
+      // Contest gate (Prompt 5): when the submission belongs to a contest
+      // — from the submission document, or from the request — the contest
+      // must exist, contain this problem, be running right now (server
+      // time, never the caller's clock), and the caller must be
+      // registered. A submission made after the contest ends is rejected
+      // here, before any judging happens.
+      const requestContestId =
+        typeof contestId === 'string' && contestId ? contestId : null
+      const docContestId =
+        typeof submission.contestId === 'string' && submission.contestId
+          ? (submission.contestId as string)
+          : null
+      if (requestContestId && docContestId && requestContestId !== docContestId) {
+        send(400, { error: 'Submission does not belong to this contest.' })
+        return
+      }
+      const effectiveContestId = docContestId ?? requestContestId
+      if (effectiveContestId) {
+        let contestData: Record<string, unknown>
+        try {
+          const doc = await firestoreGet(
+            projectId,
+            serviceTokenValue,
+            `contests/${effectiveContestId}`,
+          )
+          contestData = decodeDoc(doc as { fields?: Record<string, FirestoreValue> })
+        } catch (err) {
+          const status = (err as { status?: number }).status
+          if (status === 404) {
+            send(404, { error: 'Contest not found.' })
+            return
+          }
+          throw err
+        }
+        const rawEntries = Array.isArray(contestData.contestProblems)
+          ? (contestData.contestProblems as Array<Record<string, unknown>>)
+          : []
+        const contestProblemIds =
+          rawEntries.length > 0
+            ? rawEntries.map((e) => String(e.problemId ?? ''))
+            : (Array.isArray(contestData.problemIds)
+                ? (contestData.problemIds as unknown[])
+                : []
+              ).map((id) => String(id))
+        const startMs =
+          typeof contestData.startAt === 'string'
+            ? Date.parse(contestData.startAt)
+            : null
+        const endMs =
+          typeof contestData.endAt === 'string' ? Date.parse(contestData.endAt) : null
+        let participantExists = false
+        try {
+          await firestoreGet(
+            projectId,
+            serviceTokenValue,
+            `contestParticipants/${effectiveContestId}_${uid}`,
+          )
+          participantExists = true
+        } catch (err) {
+          const status = (err as { status?: number }).status
+          if (status !== 404) throw err
+        }
+        const gate = validateContestSubmission({
+          contest: { problemIds: contestProblemIds, startMs, endMs },
+          problemId,
+          participantExists,
+          nowMs: Date.now(),
+        })
+        if (gate) {
+          send(gate.status, { error: gate.error })
+          return
+        }
+        contestForStandings = { id: effectiveContestId, data: contestData }
+      }
+
       await markSubmission(projectId, serviceTokenValue, submissionId as string, {
         status: 'judging',
         verdict: VERDICT_LABEL.judging,
@@ -843,6 +973,19 @@ export default async function handler(req: any, res: any): Promise<void> {
     }).catch((err) => {
       throw new Error(`Judged as ${verdict} but failed to save the result: ${(err as Error).message}`)
     })
+    // Standings: recompute the contest's leaderboard (best-effort — a
+    // failed recompute never fails the already-judged submission, and
+    // the next judged submission recomputes again).
+    if (contestForStandings) {
+      await refreshContestStandings(
+        projectId,
+        serviceTokenValue,
+        contestForStandings.id,
+        contestForStandings.data,
+      ).catch((err) => {
+        console.error('Standings recompute failed:', (err as Error).message)
+      })
+    }
     send(
       200,
       buildSubmitPayload({
@@ -875,7 +1018,322 @@ async function markSubmission(
   submissionId: string,
   fields: Record<string, unknown>,
 ): Promise<void> {
-  await firestorePatchSubmission(projectId, token, submissionId, fields)
+  await firestorePatchDocument(
+    projectId,
+    token,
+    `submissions/${encodeURIComponent(submissionId)}`,
+    fields,
+  )
+}
+
+// --- Contest standings (Prompt 5) ----------------------------------------
+// The standings document (contestStandings/{contestId}) is the one place
+// participants can see the full live leaderboard: they cannot read each
+// other's submissions (the rules deny it — submission code would leak),
+// so the leaderboard cannot be computed in the browser. This function
+// recomputes it server-side after every judged contest submission.
+//
+// The computation below MIRRORS src/lib/scoring.ts (the client-side
+// engine) — the function cannot import from src/ (Vercel functions must
+// stay self-contained; a shared import crashed the project before).
+// Both are tested with the same fixtures (scripts/verify-judge-local.ts
+// and scripts/verify-contests-local.ts), so a drift shows up in tests.
+
+export interface StandingsProblem {
+  problemId: string
+  letter: string
+  points: number
+}
+
+export interface StandingsParticipant {
+  userId: string
+  displayName: string
+}
+
+export interface StandingsSubmission {
+  userId: string
+  problemId: string
+  status: string
+  createdAtMs: number
+}
+
+export interface StandingsConfig {
+  type: 'icpc' | 'points'
+  penaltyPerWrongMinutes: number
+  compileErrorCountsAsPenalty: boolean
+}
+
+export interface StandingsCell {
+  letter: string
+  status: 'solved' | 'attempted' | 'unattempted'
+  attempts: number
+  wrongBeforeAc: number
+  acMinutes: number | null
+}
+
+export interface StandingsRow {
+  userId: string
+  displayName: string
+  solvedCount: number
+  penaltyMinutes: number
+  points: number
+  lastAcceptedAt: number | null
+  problems: Record<string, StandingsCell>
+}
+
+const PENALTY_ATTEMPT_STATUSES = new Set([
+  'wrong-answer',
+  'time-limit-exceeded',
+  'memory-limit-exceeded',
+  'runtime-error',
+])
+const ATTEMPT_STATUSES = new Set([
+  ...PENALTY_ATTEMPT_STATUSES,
+  'compilation-error',
+])
+
+/** Pure standings computation — same algorithm as src/lib/scoring.ts. */
+export function buildStandingsRows(args: {
+  problems: StandingsProblem[]
+  participants: StandingsParticipant[]
+  submissions: StandingsSubmission[]
+  startMs: number
+  endMs: number
+  config: StandingsConfig
+}): StandingsRow[] {
+  const { problems, participants, submissions, startMs, endMs, config } = args
+  const participantIds = new Set(participants.map((p) => p.userId))
+  const pointsByProblem = new Map(problems.map((p) => [p.problemId, p.points]))
+  const letterByProblem = new Map(problems.map((p) => [p.problemId, p.letter]))
+
+  interface PerProblem {
+    firstAcceptedMs: number | null
+    attempts: number
+    wrongBeforeAc: number
+  }
+  const perProblem = new Map<string, PerProblem>()
+  const key = (userId: string, problemId: string) => `${userId}::${problemId}`
+
+  const ordered = [...submissions]
+    .filter(
+      (s) =>
+        participantIds.has(s.userId) &&
+        pointsByProblem.has(s.problemId) &&
+        s.createdAtMs >= startMs &&
+        s.createdAtMs <= endMs,
+    )
+    .sort((a, b) => a.createdAtMs - b.createdAtMs)
+
+  for (const submission of ordered) {
+    const entry = perProblem.get(key(submission.userId, submission.problemId)) ?? {
+      firstAcceptedMs: null,
+      attempts: 0,
+      wrongBeforeAc: 0,
+    }
+    if (entry.firstAcceptedMs !== null) continue
+    if (submission.status === 'accepted') {
+      entry.firstAcceptedMs = submission.createdAtMs
+    } else if (ATTEMPT_STATUSES.has(submission.status)) {
+      entry.attempts += 1
+      const countsAsPenalty =
+        submission.status === 'compilation-error'
+          ? config.compileErrorCountsAsPenalty
+          : PENALTY_ATTEMPT_STATUSES.has(submission.status)
+      if (countsAsPenalty) entry.wrongBeforeAc += 1
+    }
+    perProblem.set(key(submission.userId, submission.problemId), entry)
+  }
+
+  const rows: StandingsRow[] = participants.map((participant) => {
+    let solvedCount = 0
+    let penaltyMinutes = 0
+    let points = 0
+    let lastAcceptedAt: number | null = null
+    const cells: Record<string, StandingsCell> = {}
+    for (const problem of problems) {
+      const entry = perProblem.get(key(participant.userId, problem.problemId))
+      const solved = entry?.firstAcceptedMs !== null && entry?.firstAcceptedMs !== undefined
+      const acMinutes =
+        solved && entry.firstAcceptedMs !== null
+          ? Math.max(0, Math.floor((entry.firstAcceptedMs - startMs) / 60_000))
+          : null
+      if (solved) {
+        solvedCount += 1
+        points += problem.points
+        penaltyMinutes += acMinutes + config.penaltyPerWrongMinutes * entry.wrongBeforeAc
+        if (lastAcceptedAt === null || entry.firstAcceptedMs > lastAcceptedAt) {
+          lastAcceptedAt = entry.firstAcceptedMs
+        }
+      }
+      cells[problem.problemId] = {
+        letter: letterByProblem.get(problem.problemId) ?? '?',
+        status: solved ? 'solved' : entry && entry.attempts > 0 ? 'attempted' : 'unattempted',
+        attempts: entry?.attempts ?? 0,
+        wrongBeforeAc: entry?.wrongBeforeAc ?? 0,
+        acMinutes,
+      }
+    }
+    return {
+      userId: participant.userId,
+      displayName: participant.displayName,
+      solvedCount,
+      penaltyMinutes,
+      points,
+      lastAcceptedAt,
+      problems: cells,
+    }
+  })
+
+  rows.sort((a, b) => {
+    if (config.type === 'icpc') {
+      if (b.solvedCount !== a.solvedCount) return b.solvedCount - a.solvedCount
+      if (a.penaltyMinutes !== b.penaltyMinutes) return a.penaltyMinutes - b.penaltyMinutes
+    } else {
+      if (b.points !== a.points) return b.points - a.points
+    }
+    if (a.lastAcceptedAt === null && b.lastAcceptedAt === null) {
+      return a.displayName.localeCompare(b.displayName)
+    }
+    if (a.lastAcceptedAt === null) return 1
+    if (b.lastAcceptedAt === null) return -1
+    if (a.lastAcceptedAt !== b.lastAcceptedAt) return a.lastAcceptedAt - b.lastAcceptedAt
+    return a.displayName.localeCompare(b.displayName)
+  })
+  return rows
+}
+
+/**
+ * Pure contest-submission gate: is this caller allowed to submit to this
+ * contest right now? Returns the HTTP status + message to reject with, or
+ * null when the submission may proceed. Server time (nowMs) is the
+ * authority — a participant's local clock can never extend a contest.
+ */
+export function validateContestSubmission(args: {
+  contest: { problemIds: string[]; startMs: number | null; endMs: number | null } | null
+  problemId: string
+  participantExists: boolean
+  nowMs: number
+}): { status: number; error: string } | null {
+  const { contest, problemId, participantExists, nowMs } = args
+  if (!contest) return { status: 404, error: 'Contest not found.' }
+  if (!contest.problemIds.includes(problemId)) {
+    return { status: 400, error: 'This problem is not part of the contest.' }
+  }
+  if (contest.startMs === null || contest.endMs === null) {
+    return { status: 400, error: 'This contest has no schedule.' }
+  }
+  if (nowMs < contest.startMs) {
+    return { status: 403, error: 'This contest has not started yet.' }
+  }
+  if (nowMs >= contest.endMs) {
+    return { status: 410, error: 'This contest has ended — submissions are closed.' }
+  }
+  if (!participantExists) {
+    return { status: 403, error: 'You are not registered for this contest.' }
+  }
+  return null
+}
+
+/**
+ * Recompute one contest's standings document from the live data.
+ * Best-effort by design: callers log and swallow failures — a failed
+ * recompute must never fail an already-judged submission, and the next
+ * judged submission recomputes again.
+ */
+export async function refreshContestStandings(
+  projectId: string,
+  token: string,
+  contestId: string,
+  contest: Record<string, unknown>,
+): Promise<void> {
+  const rawEntries = Array.isArray(contest.contestProblems)
+    ? (contest.contestProblems as Array<Record<string, unknown>>)
+    : []
+  const problems: StandingsProblem[] =
+    rawEntries.length > 0
+      ? rawEntries.map((e, index) => ({
+          problemId: String(e.problemId ?? ''),
+          letter: typeof e.letter === 'string' ? e.letter : String.fromCharCode(65 + index),
+          points: typeof e.points === 'number' ? e.points : 0,
+        }))
+      : (Array.isArray(contest.problemIds) ? (contest.problemIds as unknown[]) : []).map(
+          (id, index) => ({
+            problemId: String(id),
+            letter: String.fromCharCode(65 + index),
+            points: 0,
+          }),
+        )
+  const problemIds = problems.map((p) => p.problemId)
+  const startMs =
+    typeof contest.startAt === 'string' ? Date.parse(contest.startAt) : Number.NaN
+  const endMs = typeof contest.endAt === 'string' ? Date.parse(contest.endAt) : Number.NaN
+  const scoringRaw =
+    contest.scoring && typeof contest.scoring === 'object'
+      ? (contest.scoring as Record<string, unknown>)
+      : {}
+  const config: StandingsConfig = {
+    type: scoringRaw.type === 'points' ? 'points' : 'icpc',
+    penaltyPerWrongMinutes:
+      typeof scoringRaw.penaltyPerWrongMinutes === 'number'
+        ? scoringRaw.penaltyPerWrongMinutes
+        : 20,
+    compileErrorCountsAsPenalty: scoringRaw.compileErrorCountsAsPenalty === true,
+  }
+
+  const participantDocs = await firestoreRunQuery(projectId, token, {
+    from: [{ collectionId: 'contestParticipants' }],
+    where: {
+      fieldFilter: {
+        field: { fieldPath: 'contestId' },
+        op: 'EQUAL',
+        value: { stringValue: contestId },
+      },
+    },
+  })
+  const participants: StandingsParticipant[] = participantDocs.map((d) => ({
+    userId: String(d.userId ?? ''),
+    displayName: String(d.displayName ?? ''),
+  }))
+
+  const submissions: StandingsSubmission[] = []
+  for (let i = 0; i < problemIds.length; i += 10) {
+    const chunk = problemIds.slice(i, i + 10)
+    const docs = await firestoreRunQuery(projectId, token, {
+      from: [{ collectionId: 'submissions' }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: 'problemId' },
+          op: 'IN',
+          value: { arrayValue: { values: chunk.map((id) => ({ stringValue: id })) } },
+        },
+      },
+    })
+    for (const d of docs) {
+      const createdMs =
+        typeof d.createdAt === 'string' ? Date.parse(d.createdAt) : Number.NaN
+      submissions.push({
+        userId: String(d.userId ?? ''),
+        problemId: String(d.problemId ?? ''),
+        status: String(d.status ?? ''),
+        createdAtMs: createdMs,
+      })
+    }
+  }
+
+  const rows = buildStandingsRows({
+    problems,
+    participants,
+    submissions,
+    startMs,
+    endMs,
+    config,
+  })
+  await firestorePatchDocument(projectId, token, `contestStandings/${contestId}`, {
+    contestId,
+    scoringType: config.type,
+    updatedAtMs: Date.now(),
+    rows,
+  })
 }
 
 /**

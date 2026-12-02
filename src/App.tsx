@@ -7,6 +7,7 @@ import { AdminDashboard } from './pages/AdminDashboard'
 import { AdminContestPage } from './pages/AdminContestPage'
 import { AdminProblemsPage } from './pages/AdminProblemsPage'
 import { ContestDetailPage } from './pages/ContestDetailPage'
+import { ContestWorkspacePage } from './pages/ContestWorkspacePage'
 import { ContestsPage } from './pages/ContestsPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { LandingPage } from './pages/LandingPage'
@@ -32,6 +33,14 @@ export default function App() {
               <Route path="/problems/:id" element={<ProblemDetailPage />} />
               <Route path="/contests" element={<ContestsPage />} />
               <Route path="/contests/:id" element={<ContestDetailPage />} />
+              <Route
+                path="/contests/:id/workspace"
+                element={
+                  <RequireAuth>
+                    <ContestWorkspacePage />
+                  </RequireAuth>
+                }
+              />
               <Route
                 path="/dashboard"
                 element={

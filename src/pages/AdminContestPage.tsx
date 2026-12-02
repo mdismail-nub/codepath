@@ -17,15 +17,14 @@ import { Badge, DemoBadge } from '../components/Badge'
 import { Button, ButtonLink } from '../components/Button'
 import { ConfirmModal } from '../components/ConfirmModal'
 import { ContestWizard } from '../components/ContestWizard'
-import { LeaderboardTable } from '../components/LeaderboardTable'
 import { PageContainer } from '../components/Layout'
+import { StandingsTable } from '../components/StandingsTable'
 import { EmptyState, Spinner, StatCard } from '../components/StatCard'
 import { db } from '../lib/firebase'
 import {
   buildParticipantCsv,
   chunkProblemIds,
   computeDisplayStatus,
-  computeLeaderboard,
   contestInviteUrl,
   copyText,
   countContestSubmissions,
@@ -37,6 +36,7 @@ import {
   type ParticipantCsvRow,
 } from '../lib/contests'
 import { mapContest, fetchAllProblems } from '../lib/queries'
+import { computeStandings, scoringConfigFor } from '../lib/scoring'
 import { formatDhaka } from '../lib/time'
 import type {
   Contest,
@@ -266,13 +266,22 @@ export function AdminContestPage() {
     const all = Object.values(submissionsByChunk).flat()
     const start = contest.startAt?.toMillis() ?? 0
     const end = contest.endAt?.toMillis() ?? Number.POSITIVE_INFINITY
+    // Participant-scoped (Prompt 5): only submissions by REGISTERED
+    // participants count as contest activity. The 4.1 live check caught
+    // the old behaviour — a submission made before the contest was even
+    // created counted in the totals because it fell inside the time
+    // window. A non-participant's submission to a contest problem is
+    // platform activity, not contest activity; it still shows on the
+    // problem page and the submissions list, just not here.
+    const participantIds = new Set(participants.map((p) => p.userId))
     return all
       .filter((s) => {
+        if (!participantIds.has(s.userId)) return false
         const created = s.createdAt?.toMillis() ?? 0
         return created >= start && created <= end
       })
       .sort((a, b) => (b.createdAt?.toMillis() ?? 0) - (a.createdAt?.toMillis() ?? 0))
-  }, [submissionsByChunk, contest])
+  }, [submissionsByChunk, contest, participants])
 
   const counts = useMemo(() => {
     if (!contest) return { total: 0, accepted: 0 }
@@ -291,18 +300,19 @@ export function AdminContestPage() {
 
   const leaderboard = useMemo(() => {
     if (!contest) return []
-    return computeLeaderboard(
-      contest.contestProblems,
-      contestSubmissions.map((s) => ({
+    return computeStandings({
+      problems: contest.contestProblems,
+      participants: participants.map((p) => ({ userId: p.userId, displayName: p.displayName })),
+      submissions: contestSubmissions.map((s) => ({
         userId: s.userId,
         problemId: s.problemId,
         status: s.status,
         createdAtMs: s.createdAt?.toMillis() ?? 0,
       })),
-      participants.map((p) => ({ userId: p.userId, displayName: p.displayName })),
-      contest.startAt?.toMillis() ?? 0,
-      contest.endAt?.toMillis() ?? Number.POSITIVE_INFINITY,
-    )
+      startMs: contest.startAt?.toMillis() ?? 0,
+      endMs: contest.endAt?.toMillis() ?? Number.POSITIVE_INFINITY,
+      config: scoringConfigFor(contest),
+    })
   }, [contest, contestSubmissions, participants])
 
   const displayStatus = contest ? computeDisplayStatus(contest) : 'upcoming'
@@ -594,7 +604,7 @@ export function AdminContestPage() {
               initial empty snapshot. */}
           <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <StatCard label="Registered participants" value={String(countUniqueParticipants(participants))} />
-            <StatCard label="Submissions" value={String(counts.total)} sub="Inside the contest window" />
+            <StatCard label="Submissions" value={String(counts.total)} sub="From registered participants" />
             <StatCard label="Accepted" value={String(counts.accepted)} sub="Across all problems" />
             <StatCard label="Problems" value={String(contest.contestProblems.length)} />
           </div>
@@ -641,6 +651,20 @@ export function AdminContestPage() {
                       {contest.passwordHash ? 'Set (hash stored only)' : 'Not set'}
                     </dd>
                   </div>
+                  <div className="flex justify-between gap-4">
+                    <dt className="text-zinc-500 dark:text-zinc-400">Scoring</dt>
+                    <dd className="font-medium text-zinc-900 dark:text-white">
+                      {contest.scoring?.type === 'points' ? 'Points' : 'ICPC (solved, then penalty)'}
+                    </dd>
+                  </div>
+                  {contest.rules?.trim() && (
+                    <div className="flex justify-between gap-4">
+                      <dt className="text-zinc-500 dark:text-zinc-400">Rules</dt>
+                      <dd className="max-w-md whitespace-pre-wrap text-right font-medium text-zinc-900 dark:text-white">
+                        {contest.rules}
+                      </dd>
+                    </div>
+                  )}
                 </dl>
               </section>
 
@@ -899,7 +923,11 @@ export function AdminContestPage() {
                 <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">
                   Leaderboard (live)
                 </h2>
-                <LeaderboardTable rows={leaderboard} />
+                <StandingsTable
+                  rows={leaderboard}
+                  problems={contest.contestProblems}
+                  scoring={contest.scoring}
+                />
               </section>
 
               <section className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900">
@@ -908,7 +936,7 @@ export function AdminContestPage() {
                 </h2>
                 {contestSubmissions.length === 0 ? (
                   <p className="mt-4 text-sm text-zinc-500 dark:text-zinc-400">
-                    No submissions inside the contest window yet.
+                    No submissions from registered participants inside the contest window yet.
                   </p>
                 ) : (
                   <ul className="mt-4 max-h-96 divide-y divide-zinc-100 overflow-y-auto dark:divide-zinc-800">

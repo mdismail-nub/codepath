@@ -3,14 +3,14 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Badge, DemoBadge } from '../components/Badge'
 import { Button, ButtonLink } from '../components/Button'
-import { LeaderboardTable } from '../components/LeaderboardTable'
 import { PageContainer } from '../components/Layout'
+import { StandingsTable } from '../components/StandingsTable'
 import { EmptyState, Spinner } from '../components/StatCard'
 import { useAuth } from '../contexts/AuthContext'
+import { useServerNow } from '../lib/clock'
 import { db } from '../lib/firebase'
 import {
   computeDisplayStatus,
-  computeLeaderboard,
   contestInviteUrl,
   copyText,
   countUniqueParticipants,
@@ -22,16 +22,22 @@ import {
 import {
   fetchContestById,
   fetchContestParticipants,
-  fetchContestSubmissions,
   fetchProblemById,
   fetchUserSubmissions,
+  subscribeContestStandings,
 } from '../lib/queries'
+import {
+  compareStandingRows,
+  computeStandings,
+  scoringConfigFor,
+} from '../lib/scoring'
 import { formatCountdown, formatDhaka } from '../lib/time'
 import type {
   Contest,
   ContestParticipant,
-  LeaderboardRow,
+  ContestStandings,
   Problem,
+  StandingRow,
   Submission,
 } from '../lib/types'
 
@@ -56,11 +62,14 @@ const inputClass =
  *   deterministic id `{contestId}_{userId}`).
  * - Problems show their contest letter, points, and unlock time; problems
  *   are locked until the contest starts and until their availableAt.
- * - Live standings reuse the same leaderboard computation as the admin
- *   dashboard. Participants cannot read other participants' submissions
- *   (Firestore rules), so for non-admins the standings show the
- *   participant list plus the viewer's own points; admins see the full
- *   leaderboard.
+ *   Registered participants open problems in the contest workspace.
+ * - Live standings come from the server-computed `contestStandings`
+ *   document (rewritten by the judge function after every judged contest
+ *   submission), so participants see the full leaderboard without anyone
+ *   reading other participants' submissions — the Firestore rules deny
+ *   that, because submission code would leak.
+ * - The countdown uses the server-adjusted clock (src/lib/clock.ts), not
+ *   the participant's local clock alone.
  */
 export function ContestDetailPage() {
   const { id } = useParams<{ id: string }>()
@@ -70,8 +79,7 @@ export function ContestDetailPage() {
   const [contest, setContest] = useState<Contest | null>(null)
   const [participants, setParticipants] = useState<ContestParticipant[]>([])
   const [problems, setProblems] = useState<Map<string, Problem | null>>(new Map())
-  const [submissions, setSubmissions] = useState<Submission[]>([])
-  const [standingsLimited, setStandingsLimited] = useState(false)
+  const [standings, setStandings] = useState<ContestStandings | null>(null)
   const [ownSubmissions, setOwnSubmissions] = useState<Submission[]>([])
   const [loading, setLoading] = useState(true)
   const [denied, setDenied] = useState(false)
@@ -85,7 +93,9 @@ export function ContestDetailPage() {
   const [unlockError, setUnlockError] = useState<string | null>(null)
   const [unlocking, setUnlocking] = useState(false)
   const [unlockedCode, setUnlockedCode] = useState<string | null>(null)
-  const [nowMs, setNowMs] = useState(Date.now())
+  // Server-adjusted clock for the countdown (src/lib/clock.ts) — the
+  // countdown must not trust the participant's local clock alone.
+  const { nowMs } = useServerNow()
   const [copied, setCopied] = useState(false)
 
   const isAdmin = profile?.role === 'admin'
@@ -127,16 +137,6 @@ export function ContestDetailPage() {
         )
         if (cancelled) return
         setProblems(problemMap)
-
-        // Contest submissions for the leaderboard. This is denied for
-        // non-admins by the Firestore rules (submissions are readable
-        // only by their owner or an admin) — that is expected, see the
-        // standings note below.
-        try {
-          setSubmissions(await fetchContestSubmissions(loaded))
-        } catch {
-          if (!cancelled) setStandingsLimited(true)
-        }
       } catch {
         if (!cancelled) setDenied(true)
       } finally {
@@ -148,6 +148,19 @@ export function ContestDetailPage() {
       cancelled = true
     }
   }, [id, user])
+
+  // Live standings document — the judge function rewrites it after every
+  // judged contest submission, so the leaderboard moves without a reload
+  // and without anyone reading other participants' submissions (the
+  // rules deny that — submission code would leak).
+  useEffect(() => {
+    if (!id) return
+    return subscribeContestStandings(
+      id,
+      (doc) => setStandings(doc),
+      () => setStandings(null),
+    )
+  }, [id])
 
   // Private-contest gate: admins bypass it; no code/password set means
   // link-only; otherwise the ?code= param, a remembered unlock, or the
@@ -187,46 +200,64 @@ export function ContestDetailPage() {
 
   // Countdown ticker while the contest is upcoming or running.
   const displayStatus = contest ? computeDisplayStatus(contest, nowMs) : 'upcoming'
-  useEffect(() => {
-    if (!contest || displayStatus === 'ended') return
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [contest, displayStatus])
 
-  const leaderboard: LeaderboardRow[] = useMemo(() => {
+  // Standings rows: the server document when present (with zero rows
+  // merged in for participants who joined after its last recompute);
+  // before any judged submission, the table is computed from the
+  // participant list plus the viewer's own submissions — other
+  // participants correctly read as zero until the document exists.
+  const standingsRows: StandingRow[] = useMemo(() => {
     if (!contest) return []
-    return computeLeaderboard(
-      contest.contestProblems,
-      submissions.map((s) => ({
-        userId: s.userId,
-        problemId: s.problemId,
-        status: s.status,
-        createdAtMs: s.createdAt?.toMillis() ?? 0,
-      })),
-      participants.map((p) => ({ userId: p.userId, displayName: p.displayName })),
-      contest.startAt?.toMillis() ?? 0,
-      contest.endAt?.toMillis() ?? Number.POSITIVE_INFINITY,
-    )
-  }, [contest, submissions, participants])
-
-  const ownPoints = useMemo(() => {
-    if (!contest || !user) return { points: 0, solved: 0 }
-    const pointsByProblem = new Map(contest.contestProblems.map((p) => [p.problemId, p.points]))
-    const solved = new Set<string>()
-    let points = 0
-    const start = contest.startAt?.toMillis() ?? 0
-    const end = contest.endAt?.toMillis() ?? Number.POSITIVE_INFINITY
-    for (const submission of ownSubmissions) {
-      if (submission.status !== 'accepted') continue
-      if (!pointsByProblem.has(submission.problemId)) continue
-      const created = submission.createdAt?.toMillis() ?? 0
-      if (created < start || created > end) continue
-      if (solved.has(submission.problemId)) continue
-      solved.add(submission.problemId)
-      points += pointsByProblem.get(submission.problemId) ?? 0
+    const config = scoringConfigFor(contest)
+    const startMs = contest.startAt?.toMillis() ?? 0
+    const endMs = contest.endAt?.toMillis() ?? Number.POSITIVE_INFINITY
+    const participantList = participants.map((p) => ({
+      userId: p.userId,
+      displayName: p.displayName,
+    }))
+    if (!standings) {
+      return computeStandings({
+        problems: contest.contestProblems,
+        participants: participantList,
+        submissions: ownSubmissions.map((s) => ({
+          userId: s.userId,
+          problemId: s.problemId,
+          status: s.status,
+          createdAtMs: s.createdAt?.toMillis() ?? 0,
+        })),
+        startMs,
+        endMs,
+        config,
+      })
     }
-    return { points, solved: solved.size }
-  }, [contest, ownSubmissions, user])
+    const seen = new Set(standings.rows.map((r) => r.userId))
+    const missing = participantList
+      .filter((p) => !seen.has(p.userId))
+      .map((p) => {
+        const cells: StandingRow['problems'] = {}
+        for (const entry of contest.contestProblems) {
+          cells[entry.problemId] = {
+            letter: entry.letter,
+            status: 'unattempted',
+            attempts: 0,
+            wrongBeforeAc: 0,
+            acMinutes: null,
+          }
+        }
+        return {
+          userId: p.userId,
+          displayName: p.displayName,
+          solvedCount: 0,
+          penaltyMinutes: 0,
+          points: 0,
+          lastAcceptedAt: null,
+          problems: cells,
+        } as StandingRow
+      })
+    return [...standings.rows, ...missing].sort((a, b) =>
+      compareStandingRows(a, b, config),
+    )
+  }, [contest, standings, participants, ownSubmissions])
 
   const handleUnlock = async () => {
     if (!contest) return
@@ -497,9 +528,16 @@ export function ContestDetailPage() {
         <div className="flex flex-col items-end gap-2">
           {user ? (
             joined ? (
-              <span className="rounded-lg bg-emerald-50 px-4 py-2 text-sm font-medium text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
-                ✓ You are registered
-              </span>
+              <>
+                <span className="rounded-lg bg-emerald-50 px-4 py-2 text-sm font-medium text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                  ✓ You are registered
+                </span>
+                {(displayStatus === 'running' || displayStatus === 'ended') && (
+                  <ButtonLink to={`/contests/${contest.id}/workspace`}>
+                    Enter workspace →
+                  </ButtonLink>
+                )}
+              </>
             ) : displayStatus === 'ended' ? (
               <Button disabled>Contest ended</Button>
             ) : deadlinePassed ? (
@@ -566,7 +604,32 @@ export function ContestDetailPage() {
               <dt className="text-zinc-500 dark:text-zinc-400">Participants</dt>
               <dd className="font-medium text-zinc-900 dark:text-white">{countUniqueParticipants(participants)}</dd>
             </div>
+            <div className="flex justify-between gap-4">
+              <dt className="text-zinc-500 dark:text-zinc-400">Problems</dt>
+              <dd className="font-medium text-zinc-900 dark:text-white">{contest.contestProblems.length}</dd>
+            </div>
+            <div className="flex justify-between gap-4">
+              <dt className="text-zinc-500 dark:text-zinc-400">Scoring</dt>
+              <dd className="font-medium text-zinc-900 dark:text-white">
+                {contest.scoring?.type === 'points' ? 'Points' : 'ICPC (solved, then penalty)'}
+              </dd>
+            </div>
           </dl>
+
+          <div className="mt-6">
+            <h3 className="text-sm font-semibold text-zinc-900 dark:text-white">
+              Contest rules
+            </h3>
+            <div className="mt-2 whitespace-pre-wrap rounded-lg bg-zinc-50 px-4 py-3 text-sm leading-relaxed text-zinc-600 dark:bg-zinc-800/60 dark:text-zinc-300">
+              {contest.rules?.trim()
+                ? contest.rules
+                : `• Solve the problems by writing code in the contest workspace and submitting it before the contest ends.
+• Each problem is judged against hidden test cases; the first Accepted submission on a problem counts.
+• ICPC scoring: rank by problems solved, then total penalty — the minutes from the contest start to your first Accepted on each solved problem, plus 20 minutes for each wrong submission before it. Unsolved problems add no penalty.
+• Submissions are individual work. Do not share code or solutions during the contest.
+• When the contest ends, submissions close and the final standings are published.`}
+            </div>
+          </div>
 
           <div className="mt-6">
             <h3 className="text-sm font-semibold text-zinc-900 dark:text-white">
@@ -597,7 +660,11 @@ export function ContestDetailPage() {
                         </span>
                         {problem && !locked ? (
                           <Link
-                            to={`/problems/${problem.id}`}
+                            to={
+                              joined && (running || displayStatus === 'ended')
+                                ? `/contests/${contest.id}/workspace?problem=${problem.id}`
+                                : `/problems/${problem.id}`
+                            }
                             className="truncate font-medium text-zinc-900 hover:underline dark:text-white"
                           >
                             {problem.title}
@@ -628,59 +695,28 @@ export function ContestDetailPage() {
         </section>
 
         <section className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900 lg:col-span-2">
-          <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">Standings</h2>
-          {standingsLimited ? (
-            <div>
-              {user && joined && (
-                <p className="mt-4 rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
-                  Your score: {ownPoints.points} pts · {ownPoints.solved} problem
-                  {ownPoints.solved === 1 ? '' : 's'} solved
-                </p>
-              )}
-              {participants.length > 0 ? (
-                <ul className="mt-4 divide-y divide-zinc-200 dark:divide-zinc-800">
-                  {participants.map((participant, index) => (
-                    <li
-                      key={participant.id}
-                      className="flex items-center justify-between py-2.5 text-sm"
-                    >
-                      <span className="text-zinc-500 dark:text-zinc-400">#{index + 1}</span>
-                      <span className="flex-1 px-3 font-medium text-zinc-900 dark:text-white">
-                        {participant.displayName}
-                        {user && participant.userId === user.uid && (
-                          <span className="ml-2 text-xs font-normal text-emerald-700 dark:text-emerald-300">
-                            (you)
-                          </span>
-                        )}
-                      </span>
-                      <span className="text-zinc-500 dark:text-zinc-400">
-                        {user && participant.userId === user.uid
-                          ? `${ownPoints.points} pts`
-                          : '— pts'}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p className="mt-4 text-sm text-zinc-500 dark:text-zinc-400">
-                  No participants yet. Standings will appear here once the contest
-                  starts and participants submit solutions.
-                </p>
-              )}
-              <p className="mt-4 text-xs text-zinc-400 dark:text-zinc-500">
-                The full live leaderboard is computed from contest submissions,
-                which only admins can read — participants see their own score
-                here. Scoring: points for each distinct problem solved (first
-                Accepted counts); ties break by whoever finished their last
-                solved problem first.
-              </p>
+          <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">
+            Standings {displayStatus === 'ended' ? '(final)' : '(live)'}
+          </h2>
+          {!standings && (
+            <p className="mt-1 text-xs text-zinc-400 dark:text-zinc-500">
+              No submissions have been judged yet — the table fills in live
+              as submissions are judged.
+            </p>
+          )}
+          <StandingsTable
+            rows={standingsRows}
+            problems={contest.contestProblems}
+            scoring={contest.scoring}
+            highlightUserId={user?.uid ?? null}
+            emptyMessage="No participants yet. Standings will appear here once the contest starts and participants submit solutions."
+          />
+          {joined && (displayStatus === 'running' || displayStatus === 'ended') && (
+            <div className="mt-4">
+              <ButtonLink to={`/contests/${contest.id}/workspace`} size="sm">
+                Open the workspace →
+              </ButtonLink>
             </div>
-          ) : (
-            <LeaderboardTable
-              rows={leaderboard}
-              highlightUserId={user?.uid ?? null}
-              emptyMessage="No participants yet. Standings will appear here once the contest starts and participants submit solutions."
-            />
           )}
         </section>
       </div>

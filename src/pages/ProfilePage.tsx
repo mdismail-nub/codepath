@@ -7,11 +7,32 @@ import { PageContainer } from '../components/Layout'
 import { EmptyState, Spinner, StatCard } from '../components/StatCard'
 import { useAuth } from '../contexts/AuthContext'
 import { db } from '../lib/firebase'
-import { fetchUserStats, fetchUserSubmissions } from '../lib/queries'
+import { computeDisplayStatus } from '../lib/contests'
 import { SUBMISSION_STATUS_LABEL } from '../lib/judge'
-import type { Submission } from '../lib/types'
+import {
+  fetchContestById,
+  fetchContestStandings,
+  fetchUserContestParticipations,
+  fetchUserStats,
+  fetchUserSubmissions,
+} from '../lib/queries'
+import { formatDhaka } from '../lib/time'
+import type {
+  Contest,
+  ContestParticipant,
+  Submission,
+} from '../lib/types'
 
 const statusLabel = SUBMISSION_STATUS_LABEL
+
+interface ContestHistoryEntry {
+  participation: ContestParticipant
+  contest: Contest | null
+  rank: number | null
+  solved: number
+  penaltyMinutes: number
+  points: number
+}
 
 export function ProfilePage() {
   const { user, profile } = useAuth()
@@ -23,6 +44,8 @@ export function ProfilePage() {
   const [loading, setLoading] = useState(true)
   const [stats, setStats] = useState({ totalSubmissions: 0, problemsSolved: 0, acceptanceRate: 0 })
   const [submissions, setSubmissions] = useState<Submission[]>([])
+  const [contestHistory, setContestHistory] = useState<ContestHistoryEntry[]>([])
+  const [historyLoading, setHistoryLoading] = useState(true)
 
   useEffect(() => {
     if (!profile) return
@@ -42,6 +65,46 @@ export function ProfilePage() {
       .catch(() => undefined)
       .finally(() => {
         if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [user])
+
+  // Contest participation history (Prompt 5 §6): every contest joined,
+  // with the rank, solved count and penalty from the server-computed
+  // standings document for that contest.
+  useEffect(() => {
+    if (!user) return
+    let cancelled = false
+    fetchUserContestParticipations(user.uid)
+      .then(async (participations) => {
+        const entries = await Promise.all(
+          participations.map(async (participation) => {
+            const contest = await fetchContestById(participation.contestId).catch(() => null)
+            const standings = await fetchContestStandings(participation.contestId).catch(
+              () => null,
+            )
+            const row = standings?.rows.find((r) => r.userId === user.uid) ?? null
+            const rank =
+              standings && row
+                ? standings.rows.findIndex((r) => r.userId === user.uid) + 1
+                : null
+            return {
+              participation,
+              contest,
+              rank,
+              solved: row?.solvedCount ?? 0,
+              penaltyMinutes: row?.penaltyMinutes ?? 0,
+              points: row?.points ?? 0,
+            } as ContestHistoryEntry
+          }),
+        )
+        if (!cancelled) setContestHistory(entries)
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setHistoryLoading(false)
       })
     return () => {
       cancelled = true
@@ -101,6 +164,73 @@ export function ProfilePage() {
           <StatCard label="Acceptance rate" value={`${stats.acceptanceRate}%`} />
         </div>
       )}
+
+      <section className="mt-10">
+        <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">Contest history</h2>
+        {historyLoading ? (
+          <p className="mt-3 text-sm text-zinc-500 dark:text-zinc-400">Loading your contests…</p>
+        ) : contestHistory.length === 0 ? (
+          <p className="mt-3 text-sm text-zinc-500 dark:text-zinc-400">
+            You have not joined any contests yet.{' '}
+            <Link to="/contests" className="font-medium underline underline-offset-4">
+              Browse contests →
+            </Link>
+          </p>
+        ) : (
+          <ul className="mt-4 divide-y divide-zinc-200 rounded-xl border border-zinc-200 bg-white dark:divide-zinc-800 dark:border-zinc-800 dark:bg-zinc-900">
+            {contestHistory.map((entry) => {
+              const contest = entry.contest
+              const status = contest ? computeDisplayStatus(contest) : null
+              return (
+                <li key={entry.participation.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+                  <div className="min-w-0">
+                    {contest ? (
+                      <Link
+                        to={`/contests/${contest.id}`}
+                        className="block truncate text-sm font-medium text-zinc-900 hover:underline dark:text-white"
+                      >
+                        {contest.title}
+                      </Link>
+                    ) : (
+                      <span className="block truncate text-sm font-medium text-zinc-500 dark:text-zinc-400">
+                        Contest unavailable
+                      </span>
+                    )}
+                    <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                      Joined{' '}
+                      {entry.participation.joinedAt
+                        ? formatDhaka(entry.participation.joinedAt)
+                        : '—'}
+                      {status ? ` · ${status === 'running' ? 'Live now' : status === 'upcoming' ? 'Upcoming' : 'Ended'}` : ''}
+                    </p>
+                  </div>
+                  <span className="flex shrink-0 items-center gap-3 text-sm">
+                    <span className="text-zinc-600 dark:text-zinc-300">
+                      {entry.rank !== null ? `#${entry.rank}` : '—'}
+                    </span>
+                    <span className="text-zinc-600 dark:text-zinc-300">
+                      {entry.solved} solved
+                    </span>
+                    <span className="text-zinc-600 dark:text-zinc-300">
+                      {contest?.scoring?.type === 'points'
+                        ? `${entry.points} pts`
+                        : `${entry.penaltyMinutes}m penalty`}
+                    </span>
+                    {contest && (status === 'running' || status === 'ended') && (
+                      <Link
+                        to={`/contests/${contest.id}/workspace`}
+                        className="font-medium text-zinc-900 underline-offset-4 hover:underline dark:text-white"
+                      >
+                        Workspace →
+                      </Link>
+                    )}
+                  </span>
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </section>
 
       <div className="mt-10 grid gap-10 lg:grid-cols-2">
         <section className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900">

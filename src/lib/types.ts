@@ -6,6 +6,67 @@ export type Difficulty = 'Easy' | 'Medium' | 'Hard'
 
 export type ContestStatus = 'upcoming' | 'running' | 'ended'
 
+/** Scoring mode for a contest. 'icpc' ranks by solved count then
+ *  penalty; 'points' ranks by total points then earliest last solve.
+ *  Configurable per contest so new modes can be added without changing
+ *  the standings engine (see src/lib/scoring.ts). */
+export type ScoringType = 'icpc' | 'points'
+
+export interface ScoringConfig {
+  type: ScoringType
+  /** Penalty minutes per wrong submission before an Accepted one (ICPC). */
+  penaltyPerWrongMinutes: number
+  /** When true, compilation errors also add penalty (ICPC default: false). */
+  compileErrorCountsAsPenalty: boolean
+}
+
+/** One cell of a standings row — a participant's result on one problem. */
+export interface StandingProblemCell {
+  letter: string
+  status: 'solved' | 'attempted' | 'unattempted'
+  /** Judged non-Accepted submissions before the first Accepted (0 when unattempted). */
+  attempts: number
+  /** Penalty-counted wrong submissions before the first Accepted. */
+  wrongBeforeAc: number
+  /** Minutes from the contest start to the first Accepted; null when unsolved. */
+  acMinutes: number | null
+}
+
+/** One row of a contest standings table. */
+export interface StandingRow {
+  userId: string
+  displayName: string
+  solvedCount: number
+  /** ICPC total penalty in minutes (0 in points mode). */
+  penaltyMinutes: number
+  /** Sum of contest points for each distinct solved problem. */
+  points: number
+  /** Epoch ms of the last counted Accepted submission (the latest of the
+   *  earliest Accepted per solved problem). Null when nothing is solved. */
+  lastAcceptedAt: number | null
+  /** Keyed by problem id. */
+  problems: Record<string, StandingProblemCell>
+}
+
+/**
+ * Server-computed standings for one contest, stored at
+ * `contestStandings/{contestId}`.
+ *
+ * Why a document, not a client-side computation: participants cannot
+ * read each other's submissions (the rules deny it — submission code
+ * would leak), so the full leaderboard cannot be computed in the
+ * browser. The judge function recomputes this document after every
+ * judged contest submission (it runs with the service user), and every
+ * client subscribes to it live. Only admins may write it.
+ */
+export interface ContestStandings {
+  contestId: string
+  scoringType: ScoringType
+  /** Epoch ms of the last recompute. */
+  updatedAtMs: number
+  rows: StandingRow[]
+}
+
 /** Admin-controlled lifecycle of a contest. A missing value on old
  *  documents means 'published' (see getLifecycle in src/lib/contests.ts). */
 export type ContestLifecycle = 'draft' | 'published' | 'cancelled'
@@ -125,6 +186,12 @@ export interface Contest {
   passwordHash?: string | null
   /** Problems with contest-specific letter/points/order/availability. */
   contestProblems: ContestProblemEntry[]
+  /** Scoring configuration (Prompt 5). Absent on old documents → ICPC
+   *  with 20 penalty minutes per wrong submission (see scoringConfigFor). */
+  scoring?: ScoringConfig
+  /** Contest rules shown to participants on the overview page. Empty or
+   *  absent → the standard rules text is shown instead. */
+  rules?: string
 }
 
 export interface Submission {
@@ -151,6 +218,11 @@ export interface Submission {
   score?: number | null
   /** Judge-side error message, e.g. when the judge service failed. */
   error?: string | null
+  /** Contest this submission was made in, when submitted from the
+   *  contest workspace (Prompt 5). Absent for plain problem-page
+   *  submissions — those still count toward a contest's standings when
+   *  they fall inside its window (the Prompt 4 behaviour). */
+  contestId?: string | null
   createdAt: Timestamp | null
 }
 

@@ -11,7 +11,12 @@ import {
   type ContestProblemDraft,
 } from '../lib/contests'
 import { dhakaWallToDate, toDatetimeLocalDhaka } from '../lib/time'
-import type { Contest, ContestLifecycle, ContestVisibility } from '../lib/types'
+import type {
+  Contest,
+  ContestLifecycle,
+  ContestVisibility,
+  ScoringType,
+} from '../lib/types'
 import { Button } from './Button'
 import { ConfirmModal } from './ConfirmModal'
 import { ContestProblemPicker } from './ContestProblemPicker'
@@ -26,7 +31,8 @@ const STEPS = ['Details', 'Schedule', 'Problems', 'Access'] as const
 /**
  * Multi-step contest creation / edit wizard.
  *
- * Steps: Details (name, description, optional banner URL) → Schedule
+ * Steps: Details (name, description, optional banner URL, scoring,
+ * contest rules) → Schedule
  * (start/end/duration in Asia/Dhaka, optional registration deadline) →
  * Problems (letters/points/order/unlock) → Access (visibility, optional
  * password, optional access code for private contests, registration
@@ -67,6 +73,14 @@ export function ContestWizard({
   const [title, setTitle] = useState(initial?.title ?? '')
   const [description, setDescription] = useState(initial?.description ?? '')
   const [bannerUrl, setBannerUrl] = useState(initial?.bannerUrl ?? '')
+  // Scoring (Prompt 5): ICPC by default — rank by solved, then penalty.
+  // Points ranks by total points instead. The choice is stored on the
+  // contest and read by the standings engine everywhere (admin dashboard,
+  // participant page, workspace, judge function's standings document).
+  const [scoringType, setScoringType] = useState<ScoringType>(
+    initial?.scoring?.type ?? 'icpc',
+  )
+  const [rules, setRules] = useState(initial?.rules ?? '')
   const [startAt, setStartAt] = useState(toDatetimeLocalDhaka(initial?.startAt ?? null))
   const [endAt, setEndAt] = useState(toDatetimeLocalDhaka(initial?.endAt ?? null))
   const [durationMinutes, setDurationMinutes] = useState(initial?.durationMinutes ?? 120)
@@ -217,6 +231,12 @@ export function ContestWizard({
         title: title.trim(),
         description: description.trim(),
         bannerUrl: bannerUrl.trim() || null,
+        scoring: {
+          type: scoringType,
+          penaltyPerWrongMinutes: 20,
+          compileErrorCountsAsPenalty: false,
+        },
+        rules: rules.trim() || null,
         status: start.getTime() > Date.now() ? 'upcoming' : 'running',
         startAt: Timestamp.fromDate(start),
         endAt: Timestamp.fromDate(end),
@@ -351,6 +371,46 @@ export function ContestWizard({
                   }}
                 />
               )}
+            </div>
+            <div>
+              <label htmlFor="cw-scoring" className={labelClass}>Scoring</label>
+              <select
+                id="cw-scoring"
+                value={scoringType}
+                onChange={(e) => setScoringType(e.target.value as ScoringType)}
+                className={inputClass}
+              >
+                <option value="icpc">
+                  ICPC — rank by problems solved, then total penalty (20 min per wrong submission)
+                </option>
+                <option value="points">
+                  Points — rank by total points for solved problems
+                </option>
+              </select>
+              <p className={hintClass}>
+                ICPC penalty for a solved problem is the minutes from the
+                contest start to the first Accepted, plus 20 minutes per wrong
+                submission before it. Changing this mid-contest re-ranks the
+                standings on the next judged submission.
+              </p>
+            </div>
+            <div>
+              <label htmlFor="cw-rules" className={labelClass}>
+                Contest rules (optional)
+              </label>
+              <textarea
+                id="cw-rules"
+                rows={4}
+                value={rules}
+                onChange={(e) => setRules(e.target.value)}
+                placeholder="One rule per line. Leave empty to show the standard rules."
+                className={inputClass}
+              />
+              <p className={hintClass}>
+                Shown to participants on the contest overview page. When empty,
+                the standard rules (solve in the workspace, first Accepted
+                counts, ICPC scoring, individual work) are shown instead.
+              </p>
             </div>
           </div>
         )}

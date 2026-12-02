@@ -5,18 +5,23 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   where,
   type DocumentData,
+  type Unsubscribe,
 } from 'firebase/firestore'
 import { db } from './firebase'
 import { letterForIndex } from './contests'
 import type {
   Contest,
   ContestParticipant,
+  ContestStandings,
   HiddenTestCase,
   Problem,
+  ScoringConfig,
+  StandingRow,
   Submission,
 } from './types'
 
@@ -185,6 +190,18 @@ export function mapContest(id: string, raw: DocumentData): Contest {
           order: index,
           availableAt: null,
         }))
+  const scoringRaw: DocumentData | null =
+    raw.scoring && typeof raw.scoring === 'object' ? raw.scoring : null
+  const scoring: ScoringConfig | undefined = scoringRaw
+    ? {
+        type: scoringRaw.type === 'points' ? 'points' : 'icpc',
+        penaltyPerWrongMinutes:
+          typeof scoringRaw.penaltyPerWrongMinutes === 'number'
+            ? scoringRaw.penaltyPerWrongMinutes
+            : 20,
+        compileErrorCountsAsPenalty: scoringRaw.compileErrorCountsAsPenalty === true,
+      }
+    : undefined
   return {
     id,
     title: raw.title ?? 'Untitled contest',
@@ -203,6 +220,8 @@ export function mapContest(id: string, raw: DocumentData): Contest {
     accessCodeHash: typeof raw.accessCodeHash === 'string' ? raw.accessCodeHash : null,
     passwordHash: typeof raw.passwordHash === 'string' ? raw.passwordHash : null,
     contestProblems,
+    scoring,
+    rules: typeof raw.rules === 'string' ? raw.rules : undefined,
   }
 }
 
@@ -255,6 +274,85 @@ export async function fetchContestParticipants(
   )
   list.sort((a, b) => (a.joinedAt?.toMillis() ?? 0) - (b.joinedAt?.toMillis() ?? 0))
   return list
+}
+
+/** Every contest one user has joined (for the profile's contest
+ *  history). Newest join first. */
+export async function fetchUserContestParticipations(
+  userId: string,
+): Promise<ContestParticipant[]> {
+  const snapshot = await getDocs(
+    query(collection(db, 'contestParticipants'), where('userId', '==', userId)),
+  )
+  const list = snapshot.docs.map(
+    (doc) => ({ id: doc.id, ...doc.data() }) as ContestParticipant,
+  )
+  list.sort((a, b) => (b.joinedAt?.toMillis() ?? 0) - (a.joinedAt?.toMillis() ?? 0))
+  return list
+}
+
+/** Map a raw contestStandings document, tolerating a missing or partial
+ *  rows array (e.g. a standings doc written before per-problem cells
+ *  existed). Returns null when the document does not exist. */
+export function mapContestStandings(
+  contestId: string,
+  raw: DocumentData,
+): ContestStandings {
+  const rows: StandingRow[] = Array.isArray(raw.rows)
+    ? raw.rows.map((row: DocumentData) => ({
+        userId: String(row.userId ?? ''),
+        displayName: String(row.displayName ?? ''),
+        solvedCount: typeof row.solvedCount === 'number' ? row.solvedCount : 0,
+        penaltyMinutes: typeof row.penaltyMinutes === 'number' ? row.penaltyMinutes : 0,
+        points: typeof row.points === 'number' ? row.points : 0,
+        lastAcceptedAt:
+          typeof row.lastAcceptedAt === 'number' ? row.lastAcceptedAt : null,
+        problems:
+          row.problems && typeof row.problems === 'object' ? row.problems : {},
+      }))
+    : []
+  return {
+    contestId,
+    scoringType: raw.scoringType === 'points' ? 'points' : 'icpc',
+    updatedAtMs: typeof raw.updatedAtMs === 'number' ? raw.updatedAtMs : 0,
+    rows,
+  }
+}
+
+/** Server-computed standings for one contest. Null until the judge
+ *  function has written the document (after the first judged contest
+ *  submission) — callers show an all-zero table from the participant
+ *  list until then. */
+export async function fetchContestStandings(
+  contestId: string,
+): Promise<ContestStandings | null> {
+  const snapshot = await getDoc(doc(db, 'contestStandings', contestId))
+  if (!snapshot.exists()) return null
+  return mapContestStandings(snapshot.id, snapshot.data())
+}
+
+/** Live subscription to the server-computed standings. The judge
+ *  function rewrites the document after every judged contest
+ *  submission, so subscribers see the leaderboard move without
+ *  reloading. */
+export function subscribeContestStandings(
+  contestId: string,
+  onData: (standings: ContestStandings | null) => void,
+  onError?: (error: Error) => void,
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'contestStandings', contestId),
+    (snapshot) => {
+      onData(
+        snapshot.exists()
+          ? mapContestStandings(snapshot.id, snapshot.data())
+          : null,
+      )
+    },
+    (error) => {
+      if (onError) onError(error as Error)
+    },
+  )
 }
 
 /**

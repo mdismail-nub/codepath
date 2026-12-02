@@ -4,6 +4,9 @@
  * scripts/verify-contests-local.ts.
  */
 import { formatDhaka } from './time'
+import { computeStandings, DEFAULT_SCORING, type ScoringSubmission } from './scoring'
+
+export type LeaderboardSubmission = ScoringSubmission
 import type {
   Contest,
   ContestLifecycle,
@@ -123,6 +126,13 @@ export function countUniqueParticipants(
 
 // --- Leaderboard ----------------------------------------------------------
 
+// The scoring engine lives in src/lib/scoring.ts (one engine for the
+// admin dashboard, the participant page, the workspace, and the judge
+// function's server-side standings). computeLeaderboard below is kept
+// for backward compatibility — the points-mode ranking it implements is
+// exactly what the engine produces, so the old call sites keep working
+// unchanged.
+
 /**
  * Leaderboard rule (shown in the UI wherever standings appear):
  * points = sum of the contest points for each distinct problem the
@@ -130,15 +140,9 @@ export function countUniqueParticipants(
  * and only submissions inside the contest window count). Ties break by
  * the earliest time of the last counted Accepted submission — whoever
  * finished their last solved problem first ranks higher.
+ *
+ * Implemented by the shared scoring engine in points mode.
  */
-export interface LeaderboardSubmission {
-  userId: string
-  problemId: string
-  status: string
-  /** Epoch ms of the submission. */
-  createdAtMs: number
-}
-
 export function computeLeaderboard(
   contestProblems: ContestProblemEntry[],
   submissions: LeaderboardSubmission[],
@@ -146,45 +150,21 @@ export function computeLeaderboard(
   windowStartMs: number,
   windowEndMs: number,
 ): LeaderboardRow[] {
-  const pointsByProblem = new Map(contestProblems.map((p) => [p.problemId, p.points]))
-  // Earliest Accepted per (user, problem) inside the window.
-  const firstAccepted = new Map<string, number>()
-  for (const submission of submissions) {
-    if (submission.status !== 'accepted') continue
-    if (!pointsByProblem.has(submission.problemId)) continue
-    if (submission.createdAtMs < windowStartMs || submission.createdAtMs > windowEndMs) continue
-    const key = `${submission.userId}::${submission.problemId}`
-    const previous = firstAccepted.get(key)
-    if (previous === undefined || submission.createdAtMs < previous) {
-      firstAccepted.set(key, submission.createdAtMs)
-    }
-  }
-
-  const rows: LeaderboardRow[] = participants.map((participant) => {
-    let points = 0
-    let solvedCount = 0
-    let lastAcceptedAt: number | null = null
-    for (const [problemId, problemPoints] of pointsByProblem) {
-      const acceptedAt = firstAccepted.get(`${participant.userId}::${problemId}`)
-      if (acceptedAt === undefined) continue
-      points += problemPoints
-      solvedCount += 1
-      if (lastAcceptedAt === null || acceptedAt > lastAcceptedAt) {
-        lastAcceptedAt = acceptedAt
-      }
-    }
-    return { userId: participant.userId, displayName: participant.displayName, points, solvedCount, lastAcceptedAt }
+  const rows = computeStandings({
+    problems: contestProblems,
+    participants,
+    submissions,
+    startMs: windowStartMs,
+    endMs: windowEndMs,
+    config: { ...DEFAULT_SCORING, type: 'points' },
   })
-
-  rows.sort((a, b) => {
-    if (b.points !== a.points) return b.points - a.points
-    if (a.lastAcceptedAt === null && b.lastAcceptedAt === null) return 0
-    if (a.lastAcceptedAt === null) return 1
-    if (b.lastAcceptedAt === null) return -1
-    if (a.lastAcceptedAt !== b.lastAcceptedAt) return a.lastAcceptedAt - b.lastAcceptedAt
-    return a.displayName.localeCompare(b.displayName)
-  })
-  return rows
+  return rows.map((row) => ({
+    userId: row.userId,
+    displayName: row.displayName,
+    points: row.points,
+    solvedCount: row.solvedCount,
+    lastAcceptedAt: row.lastAcceptedAt,
+  }))
 }
 
 /** Count contest submissions (and accepted ones) inside the time window. */
