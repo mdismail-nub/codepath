@@ -9,6 +9,7 @@ import { EmptyState, Spinner } from '../components/StatCard'
 import { useAuth } from '../contexts/AuthContext'
 import { useTheme } from '../contexts/ThemeContext'
 import { db } from '../lib/firebase'
+import { getEditorOptions } from '../lib/editorOptions'
 import {
   JudgeError,
   SUBMISSION_STATUS_CLASS,
@@ -490,16 +491,10 @@ export function ProblemDetailPage() {
                       editorRef.current = editor
                     }}
                     theme={theme === 'dark' ? 'vs-dark' : 'light'}
-                    options={{
-                      minimap: { enabled: false },
-                      fontSize: 14,
-                      lineNumbers: 'on',
-                      tabSize: languageKey === 'python3' ? 4 : 2,
-                      insertSpaces: true,
-                      wordWrap: 'on',
-                      scrollBeyondLastLine: false,
-                      automaticLayout: true,
-                    }}
+                    // Shared options (src/lib/editorOptions.ts): Enter keeps
+                    // auto-indenting, but pasted code is inserted verbatim
+                    // (no second indent pass) and tabSize is authoritative.
+                    options={getEditorOptions(languageKey)}
                   />
                 </div>
 

@@ -193,8 +193,6 @@ export function mapContest(id: string, raw: DocumentData): Contest {
     startAt: raw.startAt ?? null,
     endAt: raw.endAt ?? null,
     durationMinutes: typeof raw.durationMinutes === 'number' ? raw.durationMinutes : 0,
-    participantCount:
-      typeof raw.participantCount === 'number' ? raw.participantCount : 0,
     problemIds,
     isDemo: raw.isDemo === true,
     createdAt: raw.createdAt ?? null,
@@ -257,6 +255,41 @@ export async function fetchContestParticipants(
   )
   list.sort((a, b) => (a.joinedAt?.toMillis() ?? 0) - (b.joinedAt?.toMillis() ?? 0))
   return list
+}
+
+/**
+ * Live participant counts for a list of contests, counted from actual
+ * contestParticipants registrations — never from a stored counter. (The
+ * old seeded `participantCount` field on contest documents was fabricated
+ * demo data: Weekly #11 showed 132 while it had zero registrations. That
+ * field is no longer read anywhere.)
+ *
+ * One server-side count query per contest (single-field filter, no
+ * composite index). Never throws: a contest whose count cannot be read
+ * (e.g. a signed-out visitor before the Prompt 4.1 rules publish, which
+ * opens reads of public-contest registrations) is simply omitted, and the
+ * UI hides its count instead of showing a wrong number.
+ */
+export async function fetchContestParticipantCounts(
+  contestIds: string[],
+): Promise<Map<string, number>> {
+  const counts = new Map<string, number>()
+  await Promise.all(
+    contestIds.map(async (contestId) => {
+      try {
+        const snapshot = await getCountFromServer(
+          query(
+            collection(db, 'contestParticipants'),
+            where('contestId', '==', contestId),
+          ),
+        )
+        counts.set(contestId, snapshot.data().count)
+      } catch {
+        // Omit — the card hides the count rather than showing a guess.
+      }
+    }),
+  )
+  return counts
 }
 
 /**

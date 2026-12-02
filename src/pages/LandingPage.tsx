@@ -4,7 +4,7 @@ import { ButtonLink } from '../components/Button'
 import { ContestCard, ProblemCard } from '../components/Cards'
 import { ConfigNotice } from '../components/ConfigNotice'
 import { isFirebaseConfigured } from '../lib/firebase'
-import { countDocuments, countPublishedProblems, fetchPublicContests, fetchProblems } from '../lib/queries'
+import { countDocuments, countPublishedProblems, fetchContestParticipantCounts, fetchPublicContests, fetchProblems } from '../lib/queries'
 import type { Contest, Problem } from '../lib/types'
 import { StatCard, Spinner } from '../components/StatCard'
 
@@ -18,6 +18,9 @@ export function LandingPage() {
   }>({ users: null, problems: null, contests: null, submissions: null })
   const [problems, setProblems] = useState<Problem[]>([])
   const [contests, setContests] = useState<Contest[]>([])
+  const [participantCounts, setParticipantCounts] = useState<Map<string, number>>(
+    new Map(),
+  )
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -58,6 +61,20 @@ export function LandingPage() {
       cancelled = true
     }
   }, [])
+
+  // Live participant counts, counted from actual registrations (never
+  // from a stored counter). Contests whose count cannot be read keep no
+  // count on their card rather than a wrong number.
+  useEffect(() => {
+    if (contests.length === 0) return
+    let cancelled = false
+    fetchContestParticipantCounts(contests.map((c) => c.id)).then((counts) => {
+      if (!cancelled) setParticipantCounts(counts)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [contests])
 
   return (
     <div>
@@ -144,7 +161,11 @@ export function LandingPage() {
           ) : (
             <div className="mt-6 grid gap-4 md:grid-cols-2 lg:grid-cols-3">
               {contests.map((contest) => (
-                <ContestCard key={contest.id} contest={contest} />
+                <ContestCard
+                  key={contest.id}
+                  contest={contest}
+                  participantCount={participantCounts.get(contest.id) ?? null}
+                />
               ))}
             </div>
           )}

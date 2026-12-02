@@ -5,7 +5,7 @@ import { ContestCard, ProblemCard } from '../components/Cards'
 import { PageContainer } from '../components/Layout'
 import { EmptyState, Spinner, StatCard } from '../components/StatCard'
 import { useAuth } from '../contexts/AuthContext'
-import { fetchPublicContests, fetchProblems, fetchUserStats, fetchUserSubmissions } from '../lib/queries'
+import { fetchContestParticipantCounts, fetchPublicContests, fetchProblems, fetchUserStats, fetchUserSubmissions } from '../lib/queries'
 import { SUBMISSION_STATUS_CLASS, SUBMISSION_STATUS_LABEL } from '../lib/judge'
 import type { Contest, Problem, Submission } from '../lib/types'
 
@@ -18,6 +18,9 @@ export function DashboardPage() {
   const [stats, setStats] = useState({ totalSubmissions: 0, problemsSolved: 0, acceptanceRate: 0 })
   const [recent, setRecent] = useState<Submission[]>([])
   const [contests, setContests] = useState<Contest[]>([])
+  const [participantCounts, setParticipantCounts] = useState<Map<string, number>>(
+    new Map(),
+  )
   const [recommended, setRecommended] = useState<Problem[]>([])
   const [error, setError] = useState<string | null>(null)
 
@@ -61,6 +64,20 @@ export function DashboardPage() {
       cancelled = true
     }
   }, [user])
+
+  // Live participant counts, counted from actual registrations (never
+  // from a stored counter). Contests whose count cannot be read keep no
+  // count on their card rather than a wrong number.
+  useEffect(() => {
+    if (contests.length === 0) return
+    let cancelled = false
+    fetchContestParticipantCounts(contests.map((c) => c.id)).then((counts) => {
+      if (!cancelled) setParticipantCounts(counts)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [contests])
 
   const firstName = profile?.displayName?.split(' ')[0] ?? 'Coder'
 
@@ -153,7 +170,11 @@ export function DashboardPage() {
               ) : (
                 <div className="mt-4 space-y-4">
                   {contests.map((contest) => (
-                    <ContestCard key={contest.id} contest={contest} />
+                    <ContestCard
+                      key={contest.id}
+                      contest={contest}
+                      participantCount={participantCounts.get(contest.id) ?? null}
+                    />
                   ))}
                 </div>
               )}

@@ -13,6 +13,7 @@ import {
   computeLeaderboard,
   contestInviteUrl,
   copyText,
+  countUniqueParticipants,
   getLifecycle,
   isContestRunning,
   verifyAccessCode,
@@ -280,11 +281,15 @@ export function ContestDetailPage() {
         setJoined(true)
         return
       }
+      // Participant documents deliberately store NO email address
+      // (Prompt 4.1): emails live only in users/{uid}, so registration
+      // lists can be readable for public contests without exposing
+      // emails. Admin CSV export and participant search resolve the email
+      // from the user profile instead.
       await setDoc(participantRef, {
         contestId: contest.id,
         userId: user.uid,
         displayName: profile.displayName,
-        email: user.email ?? profile.email ?? '',
         joinedAt: serverTimestamp(),
       })
       setJoined(true)
@@ -559,7 +564,7 @@ export function ContestDetailPage() {
             </div>
             <div className="flex justify-between gap-4">
               <dt className="text-zinc-500 dark:text-zinc-400">Participants</dt>
-              <dd className="font-medium text-zinc-900 dark:text-white">{participants.length}</dd>
+              <dd className="font-medium text-zinc-900 dark:text-white">{countUniqueParticipants(participants)}</dd>
             </div>
           </dl>
 

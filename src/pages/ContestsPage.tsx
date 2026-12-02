@@ -4,7 +4,7 @@ import { ConfigNotice } from '../components/ConfigNotice'
 import { PageContainer } from '../components/Layout'
 import { EmptyState, Spinner } from '../components/StatCard'
 import { computeDisplayStatus } from '../lib/contests'
-import { fetchPublicContests } from '../lib/queries'
+import { fetchContestParticipantCounts, fetchPublicContests } from '../lib/queries'
 import { formatDhaka } from '../lib/time'
 import type { Contest } from '../lib/types'
 
@@ -12,6 +12,9 @@ type Filter = 'all' | 'upcoming' | 'running' | 'ended'
 
 export function ContestsPage() {
   const [contests, setContests] = useState<Contest[]>([])
+  const [participantCounts, setParticipantCounts] = useState<Map<string, number>>(
+    new Map(),
+  )
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [filter, setFilter] = useState<Filter>('all')
@@ -33,6 +36,20 @@ export function ContestsPage() {
       cancelled = true
     }
   }, [])
+
+  // Live participant counts, counted from actual registrations (never
+  // from a stored counter). Contests whose count cannot be read keep no
+  // count on their card rather than a wrong number.
+  useEffect(() => {
+    if (contests.length === 0) return
+    let cancelled = false
+    fetchContestParticipantCounts(contests.map((c) => c.id)).then((counts) => {
+      if (!cancelled) setParticipantCounts(counts)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [contests])
 
   const filtered =
     filter === 'all' ? contests : contests.filter((c) => computeDisplayStatus(c) === filter)
@@ -92,7 +109,11 @@ export function ContestsPage() {
       ) : (
         <div className="mt-6 grid gap-4 md:grid-cols-2 lg:grid-cols-3">
           {filtered.map((contest) => (
-            <ContestCard key={contest.id} contest={contest} />
+            <ContestCard
+              key={contest.id}
+              contest={contest}
+              participantCount={participantCounts.get(contest.id) ?? null}
+            />
           ))}
         </div>
       )}

@@ -64,8 +64,20 @@ export function formatDate(timestamp: { toDate: () => Date } | null): string {
 }
 
 /** Contest times are shown in Asia/Dhaka, computed live from the contest
- *  lifecycle and times (not the stored status, which goes stale). */
-export function ContestCard({ contest }: { contest: Contest }) {
+ *  lifecycle and times (not the stored status, which goes stale).
+ *
+ *  The participant count is a live count of actual registrations, passed
+ *  in by the caller (see fetchContestParticipantCounts) — it is never
+ *  read from a stored field on the contest document. When the count is
+ *  not available (null/undefined), the card shows no count at all rather
+ *  than a fabricated number. */
+export function ContestCard({
+  contest,
+  participantCount = null,
+}: {
+  contest: Contest
+  participantCount?: number | null
+}) {
   const displayStatus = computeDisplayStatus(contest)
   const lifecycle = getLifecycle(contest)
   return (
@@ -94,7 +106,11 @@ export function ContestCard({ contest }: { contest: Contest }) {
       <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-zinc-500 dark:text-zinc-400">
         <span>{formatDhaka(contest.startAt)}</span>
         <span>{contest.durationMinutes} min</span>
-        <span>{contest.participantCount} participants</span>
+        {typeof participantCount === 'number' && (
+          <span>
+            {participantCount} participant{participantCount === 1 ? '' : 's'}
+          </span>
+        )}
       </div>
       {contest.isDemo && (
         <div className="mt-3">

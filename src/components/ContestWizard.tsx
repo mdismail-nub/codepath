@@ -244,7 +244,6 @@ export function ContestWizard({
       } else {
         const ref = await addDoc(collection(db, 'contests'), {
           ...data,
-          participantCount: 0,
           isDemo: false,
           createdAt: serverTimestamp(),
         })

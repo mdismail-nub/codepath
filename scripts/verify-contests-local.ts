@@ -15,7 +15,11 @@
  *   (e) SHA-256 hashing of access codes / passwords (WebCrypto path the
  *       app uses) against node:crypto digests, plus wrong-code rejection;
  *   (f) display status and public visibility, including legacy documents
- *       that lack the new fields.
+ *       that lack the new fields;
+ *   (g) Prompt 4.1 fixes — participant counts from registration rows
+ *       (duplicates counted once), submission-chunk splitting for the
+ *       admin dashboard listeners, and the editor options that keep
+ *       pasted code verbatim while Enter keeps auto-indenting.
  *
  * Run:  npx tsx scripts/verify-contests-local.ts
  * (invoked by `npm run verify-contests`.)
@@ -27,10 +31,12 @@
  */
 import { createHash } from 'node:crypto'
 import {
+  chunkProblemIds,
   computeDisplayStatus,
   computeLeaderboard,
   contestInviteUrl,
   countContestSubmissions,
+  countUniqueParticipants,
   generateAccessCode,
   getLifecycle,
   hashAccessCode,
@@ -43,6 +49,7 @@ import {
   verifyContestPassword,
   sha256Hex,
 } from '../src/lib/contests.ts'
+import { getEditorOptions } from '../src/lib/editorOptions.ts'
 import {
   dhakaOffsetMs,
   dhakaWallToDate,
@@ -308,6 +315,96 @@ check(
   contestInviteUrl('https://codepath-seven-tau.vercel.app', 'abc123', 'K7M2QX9P') ===
     'https://codepath-seven-tau.vercel.app/contests/abc123?code=K7M2QX9P',
 )
+
+// --- (g) Prompt 4.1: live counts, chunk readiness, editor options --------
+
+check(
+  'counts: duplicate registrations count once',
+  countUniqueParticipants([{ userId: 'u1' }, { userId: 'u1' }, { userId: 'u2' }]) === 2,
+  'u1 twice + u2 → 2',
+)
+check('counts: empty registrations count 0', countUniqueParticipants([]) === 0)
+check(
+  'counts: distinct registrations counted',
+  countUniqueParticipants([{ userId: 'u1' }, { userId: 'u2' }, { userId: 'u3' }]) === 3,
+)
+check(
+  'counts: a stored counter is never consulted — only registration rows',
+  // The old seeded field (e.g. Weekly #11: 132) is not an input to this
+  // function at all; the count comes from the rows passed in.
+  countUniqueParticipants([]) === 0,
+)
+check('chunks: 0 problems → no chunks', chunkProblemIds([]).length === 0)
+check(
+  'chunks: 2 problems → 1 chunk',
+  chunkProblemIds(['a', 'b']).length === 1 &&
+    chunkProblemIds(['a', 'b'])[0].join(',') === 'a,b',
+)
+check(
+  'chunks: 11 problems → chunks of 10 + 1',
+  (() => {
+    const chunks = chunkProblemIds(Array.from({ length: 11 }, (_, i) => `p${i}`))
+    return chunks.length === 2 && chunks[0].length === 10 && chunks[1].length === 1
+  })(),
+)
+check(
+  'chunks: 25 problems → 3 chunks, all ids preserved in order',
+  (() => {
+    const ids = Array.from({ length: 25 }, (_, i) => `p${i}`)
+    const chunks = chunkProblemIds(ids)
+    return (
+      chunks.length === 3 &&
+      chunks.flat().join(',') === ids.join(',') &&
+      chunks.every((c) => c.length <= 10)
+    )
+  })(),
+)
+// Mirrors the live final check: two failed (compilation-error) attempts
+// plus one Accepted inside the window — the dashboard must show total 3,
+// accepted 1, not 0/0.
+const finalCheckCounts = countContestSubmissions(
+  [
+    { userId: 'u1', problemId: 'p1', status: 'compilation-error', createdAtMs: T0 + 60_000 },
+    { userId: 'u1', problemId: 'p1', status: 'compilation-error', createdAtMs: T0 + 120_000 },
+    { userId: 'u1', problemId: 'p1', status: 'accepted', createdAtMs: T0 + 180_000 },
+  ],
+  ['p1', 'p2'],
+  T0,
+  T1,
+)
+check(
+  'counts: full snapshot — failed attempts count in total, only Accepted counts as accepted',
+  finalCheckCounts.total === 3 && finalCheckCounts.accepted === 1,
+  JSON.stringify(finalCheckCounts),
+)
+for (const [key, expectedTabSize] of [
+  ['cpp17', 2],
+  ['python3', 4],
+  ['java17', 2],
+] as const) {
+  const opts = getEditorOptions(key)
+  check(
+    `editor: ${key} never auto-indents pasted code`,
+    opts.autoIndentOnPaste === false,
+    `autoIndentOnPaste=${String(opts.autoIndentOnPaste)}`,
+  )
+  check(
+    `editor: ${key} keeps Enter auto-indent (language rules)`,
+    opts.autoIndent === 'full',
+    `autoIndent=${String(opts.autoIndent)}`,
+  )
+  check(
+    `editor: ${key} never formats on paste`,
+    opts.formatOnPaste === false && opts.formatOnType === false,
+  )
+  check(
+    `editor: ${key} uses the configured tab width, never a guessed one`,
+    opts.detectIndentation === false &&
+      opts.tabSize === expectedTabSize &&
+      opts.insertSpaces === true,
+    `tabSize=${String(opts.tabSize)}`,
+  )
+}
 
 // --- Summary ---------------------------------------------------------------
 console.log(`\n${passed} passed, ${failed} failed`)

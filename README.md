@@ -96,9 +96,10 @@ The rules enforce:
 - **Creation wizard** (`/admin` → Create contest, `src/components/ContestWizard.tsx`): four steps — Details (name, description, optional banner image URL), Schedule (start/end/duration, optional registration deadline), Problems (see below), Access (visibility Public/Private, optional contest password, optional access code for private contests, registration settings). Duration and end time stay in sync: changing the start or the duration recomputes the end; changing the end recomputes the duration. Validation: end after start, deadline before start, duration ≥ 15 minutes. All times are entered and interpreted as **Asia/Dhaka** wall time (`src/lib/time.ts`) — never as the browser's local timezone — and displayed with an explicit "(Asia/Dhaka)" label. The banner is a URL field only; this project has no Firebase Storage configured, so there is no upload.
 - **Problems in a contest** (`src/components/ContestProblemPicker.tsx`): search the problem library and add published (or draft) problems, or create a new one via the existing `ProblemForm` in a modal. Each problem gets an auto-assigned letter (A, B, C…), editable contest points (defaulting to the problem's points), move up/down ordering, and an optional unlock time (`availableAt`) for contest-specific availability. Stored as `contestProblems` on the contest document; the legacy `problemIds` array is kept in sync. On the participant contest page, problems show their letter and points and stay locked until the contest starts and until their unlock time.
 - **Lifecycle & controls** (per-contest admin dashboard, `/admin/contests/:id`): draft → publish, save as draft, edit, cancel, start now (moves start to now), end now (moves end to now), delete (removes the contest and its registrations). Every change to a running contest and every destructive action asks for confirmation through `ConfirmModal`; editing a running contest shows an explicit warning and a confirmation. Drafts are visible only to admins — never in the public list.
-- **Contest dashboard** (`src/pages/AdminContestPage.tsx`): live status (computed from lifecycle + times), start/end in Asia/Dhaka, registered participant count, submission count and accepted count inside the contest window, and a live leaderboard fed by `onSnapshot` listeners on participants and submissions.
+- **Contest dashboard** (`src/pages/AdminContestPage.tsx`): live status (computed from lifecycle + times), start/end in Asia/Dhaka, registered participant count, submission count and accepted count inside the contest window, and a live leaderboard fed by `onSnapshot` listeners on participants and submissions. The stats render only after **every** listener has delivered its first snapshot (Prompt 4.1): before that fix the first paint showed 0 as if it were the final answer, because the stats rendered as soon as the contest document arrived while the submission listeners were still in flight. A failed listener is now shown as an error with a Retry button instead of silent zeros.
+- **Participant counts are always live, counted from real registrations.** Every count shown anywhere (public contest cards, landing page, participant dashboard, contest detail page, admin dashboard) comes from actual `contestParticipants` documents — via `fetchContestParticipantCounts` (server-side count queries) on the public surfaces and `countUniqueParticipants` (distinct `userId`s, so a duplicate row can never inflate the number) on the admin/detail pages. There is no stored counter field anywhere: the old seeded `participantCount` (e.g. Weekly #11: 132 with zero real registrations) is no longer written by the seed or the wizard and is not read by any code. The 4 live demo documents still carry the stale field in Firestore, but nothing reads it; it can be removed with a console field-delete if desired.
 - **Leaderboard rule** (used by the admin dashboard and the participant contest page): points = sum of the contest points for each distinct problem the participant has Accepted (only the first Accepted per problem counts, and only submissions inside the contest window count). Ties break by the earliest time of the last counted Accepted submission — whoever finished their last solved problem first ranks higher.
-- **Participant management** (admin contest dashboard): registered participants with search by name/email, per-participant details (profile, role, account age), removal with confirmation, and CSV download (name, email, joined time in Asia/Dhaka). Joining stores the participant's email on the registration document so exports work without a profile lookup (older documents fall back to the profile).
+- **Participant management** (admin contest dashboard): registered participants with search by name/email, per-participant details (profile, role, account age), removal with confirmation, and CSV download (name, email, joined time in Asia/Dhaka). Registration documents store **no email address** — emails live only in the user profile, so registration lists can be readable for public contests (which is what lets the public list show live counts to signed-out visitors) without exposing emails. Exports and search resolve the email from the profile; older documents that still carry an email keep working.
 - **Invitations**: every contest has a unique URL `/contests/{id}` and a copy-invitation-link button (clipboard with a fallback). Private contests can have an 8-character access code; the invitation link can carry it as `?code=XXXX` so opening the link pre-fills it. Participants opening a shared link log in or register and then join.
 - **Access codes & passwords**: only the **SHA-256 hash** is ever stored in Firestore (`accessCodeHash`, `passwordHash`). The plaintext code is shown to the admin exactly once, at creation or regeneration, and never written anywhere. Codes are case-insensitive; passwords are case-sensitive. A lost code can only be replaced by generating a new one.
 - **Participant contest page** (`/contests/:id`): banner, countdown to start/end, details in Asia/Dhaka, problems with letters/points/unlock states, join with correct states (log in to join, registered, registration closed after the deadline, contest ended), and standings. Duplicate joins are prevented (participant documents use the deterministic id `{contestId}_{userId}`).
@@ -108,9 +109,42 @@ The rules enforce:
 - **The private-contest gate is enforced in the app UI, not on the server.** The access code / password is verified client-side by comparing SHA-256 hashes. A determined user with direct Firestore access could write a `contestParticipants` document for themselves, because the Firestore rule can only check `userId == auth.uid`, not the code. The code/password still keeps casual visitors out and the plaintext is never stored, but this is not server-side enforcement — do not present it as such. (Enforcing it server-side would need a Cloud Function or a custom claim; neither exists in this project yet.)
 - **Participants do not see the full live leaderboard.** Submissions are readable only by their owner or an admin (an existing protection, deliberately untouched), so the participant contest page cannot read other participants' submissions. It shows the participant list plus the viewer's own points, with a note explaining why. Admins see the full live leaderboard on the contest page and on the admin contest dashboard.
 
+### Prompt 4.1 — contest bug fixes (2026-12-03)
+
+Three bugs found by the Prompt 4 live tests, fixed without redesigning
+anything (details, root causes, and the live regression checklist are in
+`VERIFICATION.md` under "Prompt 4.1"):
+
+1. **Stale admin dashboard statistics.** The dashboard rendered its
+   stats as soon as the contest document arrived, while the submission
+   listeners were still in flight, so the first paint showed
+   Submissions 0 / Accepted 0 / 0 pts as if final. The stats now render
+   only after every listener (participants + every submission chunk) has
+   delivered its first snapshot, and a failed listener shows an error
+   with a Retry button instead of silent zeros.
+2. **Misleading seeded participant counts.** The public list showed
+   Weekly #11 with 132 participants from a fabricated seeded
+   `participantCount` field while it had zero real registrations. All
+   counts now come from actual `contestParticipants` registrations; the
+   stored field is no longer written or read anywhere. To make the live
+   counts work for signed-out visitors, participant documents no longer
+   store email addresses (emails live only in the user profile), and the
+   rules let anyone read registrations of published public contests.
+   **Deploy order matters: publish the rules BEFORE deploying this
+   code** — the new join flow omits the email field, which the old
+   rules still require, so code-first would break joining.
+3. **Editor paste double-indentation.** Pasting is now explicitly
+   verbatim (`autoIndentOnPaste: false`, `formatOnPaste: false`,
+   `detectIndentation: false` in `src/lib/editorOptions.ts`) while
+   Enter keeps auto-indenting (`autoIndent: 'full'`). Note: the
+   double-indent seen in testing came from *simulated typing*, not a
+   clipboard paste — typing leading spaces after an auto-indent stacks
+   them, which no configuration can fix without disabling auto-indent.
+   The live regression test must use a real paste.
+
 ### Judge engine
 
-- **Editor** (`/problems/:id`): Monaco Editor with syntax highlighting, line numbers, formatting action, light/dark theme sync, and adjustable height (Small/Medium/Large). Language selector for C++17, Python 3, Java 17 — changing language loads that language's starter code only when the editor is empty or still holds the previous starter; your written code is never overwritten.
+- **Editor** (`/problems/:id`): Monaco Editor with syntax highlighting, line numbers, formatting action, light/dark theme sync, and adjustable height (Small/Medium/Large). Language selector for C++17, Python 3, Java 17 — changing language loads that language's starter code only when the editor is empty or still holds the previous starter; your written code is never overwritten. Pasting code inserts it verbatim — the editor never applies a second indentation pass to pasted text (`autoIndentOnPaste: false`, `formatOnPaste: false`; see `src/lib/editorOptions.ts`) — while pressing Enter keeps auto-indenting from the language rules (`autoIndent: 'full'`). Tab width is the configured one (4 for Python, 2 for C++/Java); the editor never guesses it from the file content (`detectIndentation: false`).
 - **Run**: executes the code against the problem's sample test cases and shows per-sample verdict, stdout, stderr, compile output, time, and memory. No submission is created.
 - **Submit**: creates a `submissions/{id}` document (`status: "pending"`), then the judge runs the code against the full hidden suite and writes back the verdict, time, memory, passed/total cases, and score. Submit responses never contain hidden test content — only pass/fail, time, and memory per case.
 - **Architecture** (`api/judge/run.ts`, POST `/api/judge/run`): a self-contained Vercel function — it imports nothing from `src/` (a shared import crashed a previous project with `FUNCTION_INVOCATION_FAILED`). The flow is:

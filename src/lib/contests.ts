@@ -93,6 +93,34 @@ export function normalizeContestProblems(
   }))
 }
 
+// --- Problem chunking (Firestore `in` queries) ---------------------------
+
+/** Split problem ids into chunks of at most 10 for Firestore `in`
+ *  queries (the `in` operator accepts at most 10 values). Pure, so the
+ *  admin dashboard can track first-snapshot readiness per chunk. */
+export function chunkProblemIds(problemIds: string[]): string[][] {
+  const chunks: string[][] = []
+  for (let i = 0; i < problemIds.length; i += 10) {
+    chunks.push(problemIds.slice(i, i + 10))
+  }
+  return chunks
+}
+
+// --- Participant counts ---------------------------------------------------
+
+/**
+ * Distinct registered participants. Registrations use the deterministic
+ * document id `{contestId}_{userId}`, so a second join overwrites the
+ * same document instead of creating a second registration — but count
+ * distinct userIds anyway, so a duplicate row (e.g. written by an older
+ * client) can never inflate a displayed count.
+ */
+export function countUniqueParticipants(
+  registrations: Array<{ userId: string }>,
+): number {
+  return new Set(registrations.map((r) => r.userId)).size
+}
+
 // --- Leaderboard ----------------------------------------------------------
 
 /**

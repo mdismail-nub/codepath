@@ -31,6 +31,18 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    /**
+     * True when the contest is published and public. Used to let anyone
+     * read registrations for public contests (live participant counts).
+     * Fails closed (deny) when the contest document is missing or has no
+     * lifecycle/visibility fields.
+     */
+    function isPublicContest(contestId) {
+      let contest = get(/databases/$(database)/documents/contests/$(contestId)).data;
+      return contest.get('lifecycle', null) == 'published'
+        && contest.get('visibility', null) == 'public';
+    }
+
     // --- Users -------------------------------------------------------------
     match /users/{userId} {
       // Anyone signed in can read public profile info.
@@ -89,8 +101,17 @@ service cloud.firestore {
     }
 
     // --- Contest participation --------------------------------------------
+    // Participant documents contain NO email address (emails live only in
+    // users/{uid}, readable by signed-in users). A participant document is
+    // just { contestId, userId, displayName, joinedAt } — the same
+    // information already shown publicly in contest standings — so anyone
+    // may read registrations for published PUBLIC contests. That is what
+    // lets the public contest list show live participant counts (counted
+    // from real registrations, never from a stored counter), including for
+    // signed-out visitors. Registrations for private, draft, or cancelled
+    // contests stay signed-in-only.
     match /contestParticipants/{docId} {
-      allow read: if isSignedIn();
+      allow read: if isSignedIn() || isPublicContest(resource.data.contestId);
       // A participant joins a contest for themselves only, with the
       // documented fields. The app uses the deterministic document id
       // `{contestId}_{userId}`, so a duplicate join overwrites the same
@@ -99,7 +120,6 @@ service cloud.firestore {
         && request.resource.data.userId == request.auth.uid
         && request.resource.data.contestId is string
         && request.resource.data.displayName is string
-        && request.resource.data.email is string
         && request.resource.data.joinedAt is timestamp;
       allow delete: if isOwner(resource.data.userId) || isAdmin();
       allow update: if isAdmin();

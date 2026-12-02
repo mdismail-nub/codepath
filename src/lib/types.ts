@@ -105,7 +105,6 @@ export interface Contest {
   startAt: Timestamp | null
   endAt: Timestamp | null
   durationMinutes: number
-  participantCount: number
   /** Legacy flat list of problem ids — kept in sync with contestProblems. */
   problemIds: string[]
   isDemo: boolean
@@ -160,8 +159,10 @@ export interface ContestParticipant {
   contestId: string
   userId: string
   displayName: string
-  /** Stored at join time so admin exports have emails without a profile
-   *  lookup. Old documents may not have it — fall back to users/{uid}. */
+  /** Legacy documents written before Prompt 4.1 stored the email here.
+   *  New joins do NOT store it (emails stay in users/{uid}, so
+   *  registration lists can be readable for public contests without
+   *  exposing emails). Admin exports/search resolve it from the profile. */
   email?: string
   joinedAt: Timestamp | null
 }

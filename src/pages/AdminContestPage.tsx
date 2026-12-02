@@ -23,11 +23,13 @@ import { EmptyState, Spinner, StatCard } from '../components/StatCard'
 import { db } from '../lib/firebase'
 import {
   buildParticipantCsv,
+  chunkProblemIds,
   computeDisplayStatus,
   computeLeaderboard,
   contestInviteUrl,
   copyText,
   countContestSubmissions,
+  countUniqueParticipants,
   downloadCsv,
   generateAccessCode,
   getLifecycle,
@@ -81,6 +83,17 @@ export function AdminContestPage() {
   const [problems, setProblems] = useState<Problem[]>([])
   const [loading, setLoading] = useState(true)
   const [notFound, setNotFound] = useState(false)
+  // Readiness of the live listeners (Prompt 4.1, bug 1): the stats must
+  // never render from an empty snapshot as if it were the final answer.
+  // Each flag flips true only when its listener has delivered its first
+  // snapshot (or errored, in which case liveError explains why). The page
+  // keeps its loading spinner until the contest document, the participants
+  // AND every submission chunk have all reported in.
+  const [participantsReady, setParticipantsReady] = useState(false)
+  const [submissionsReady, setSubmissionsReady] = useState(false)
+  const [liveError, setLiveError] = useState<string | null>(null)
+  // Bumped by the Retry button to re-attach both live listeners.
+  const [listenersNonce, setListenersNonce] = useState(0)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [editing, setEditing] = useState(false)
@@ -94,6 +107,11 @@ export function AdminContestPage() {
   const [expandedParticipant, setExpandedParticipant] = useState<string | null>(null)
   const [removingId, setRemovingId] = useState<string | null>(null)
   const [exporting, setExporting] = useState(false)
+  // Participant documents no longer store an email address (Prompt 4.1:
+  // emails stay in users/{uid} so registration lists can be readable for
+  // public contests without exposing emails). Resolve emails from the
+  // user profiles for search, CSV export, and display.
+  const [participantEmails, setParticipantEmails] = useState<Record<string, string>>({})
 
   // Live contest document.
   useEffect(() => {
@@ -119,6 +137,7 @@ export function AdminContestPage() {
   // Live participants.
   useEffect(() => {
     if (!id) return
+    setParticipantsReady(false)
     const unsubscribe = onSnapshot(
       query(collection(db, 'contestParticipants'), where('contestId', '==', id)),
       (snapshot) => {
@@ -127,27 +146,51 @@ export function AdminContestPage() {
         )
         list.sort((a, b) => (a.joinedAt?.toMillis() ?? 0) - (b.joinedAt?.toMillis() ?? 0))
         setParticipants(list)
+        setParticipantsReady(true)
       },
-      () => setError('Could not load participants.'),
+      () => {
+        // A failed listener must be visible and recoverable — never a
+        // silent zero. Mark ready so the page renders (with the error)
+        // instead of spinning forever.
+        setLiveError('Could not load the participant list for this contest.')
+        setParticipantsReady(true)
+      },
     )
     return unsubscribe
-  }, [id])
+  }, [id, listenersNonce])
 
   // Live submissions for the contest's problems (chunked `in` queries).
+  // The stats below render only once every chunk has delivered its first
+  // snapshot: before this fix they rendered from the initial empty
+  // `submissionsByChunk` while the listeners were still in flight, so the
+  // first paint showed Submissions 0 / Accepted 0 / 0 pts as if final —
+  // while the participants listener (attached at mount, before the contest
+  // document even loaded) usually won its race and showed the right
+  // participant count. The contest page never had this bug: it gates its
+  // whole render on one-time fetches completing.
   const problemIdsKey = useMemo(
     () => (contest?.contestProblems ?? []).map((p) => p.problemId).join(','),
     [contest],
   )
   useEffect(() => {
     const problemIds = problemIdsKey ? problemIdsKey.split(',') : []
+    const chunks = chunkProblemIds(problemIds)
     setSubmissionsByChunk({})
-    if (problemIds.length === 0) {
+    setSubmissionsReady(false)
+    if (chunks.length === 0) {
+      setSubmissionsReady(true)
       return
     }
+    // First-snapshot tracking per chunk. The effect cleanup unsubscribes
+    // the old listeners, so a stale callback can never mark a new run
+    // ready with another run's data.
+    const readyChunks = new Set<number>()
+    const markChunkReady = (chunkIndex: number) => {
+      readyChunks.add(chunkIndex)
+      if (readyChunks.size >= chunks.length) setSubmissionsReady(true)
+    }
     const unsubscribes: Array<() => void> = []
-    for (let i = 0; i < problemIds.length; i += 10) {
-      const chunkIndex = i / 10
-      const chunk = problemIds.slice(i, i + 10)
+    chunks.forEach((chunk, chunkIndex) => {
       unsubscribes.push(
         onSnapshot(
           query(collection(db, 'submissions'), where('problemId', 'in', chunk)),
@@ -156,13 +199,23 @@ export function AdminContestPage() {
               (d) => ({ id: d.id, ...d.data() }) as Submission,
             )
             setSubmissionsByChunk((prev) => ({ ...prev, [chunkIndex]: list }))
+            markChunkReady(chunkIndex)
           },
-          () => undefined,
+          () => {
+            // Was `() => undefined` — a failed listener looked exactly
+            // like "no submissions" and never recovered. Surface it and
+            // mark the chunk ready so the page renders (with the error)
+            // instead of spinning forever.
+            setLiveError(
+              'Could not load submissions for this contest. Live updates are paused.',
+            )
+            markChunkReady(chunkIndex)
+          },
         ),
       )
-    }
+    })
     return () => unsubscribes.forEach((unsubscribe) => unsubscribe())
-  }, [problemIdsKey])
+  }, [problemIdsKey, listenersNonce])
 
   // Problem titles for the submissions monitor and problem list.
   useEffect(() => {
@@ -170,6 +223,37 @@ export function AdminContestPage() {
       .then(setProblems)
       .catch(() => setProblems([]))
   }, [])
+
+  // Resolve participant emails from their user profiles (see the note on
+  // participantEmails above). Legacy registration documents may still
+  // carry an email field — that is used first when present.
+  useEffect(() => {
+    const missing = participants
+      .filter((p) => !p.email && !participantEmails[p.userId])
+      .map((p) => p.userId)
+    if (missing.length === 0) return
+    let cancelled = false
+    Promise.all(
+      missing.map(async (userId) => {
+        try {
+          const snapshot = await getDoc(doc(db, 'users', userId))
+          return [userId, (snapshot.data()?.email as string | undefined) ?? ''] as const
+        } catch {
+          return [userId, ''] as const
+        }
+      }),
+    ).then((entries) => {
+      if (!cancelled) {
+        setParticipantEmails((prev) => ({ ...prev, ...Object.fromEntries(entries) }))
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [participants, participantEmails])
+
+  const emailForParticipant = (participant: ContestParticipant): string =>
+    participant.email ?? participantEmails[participant.userId] ?? ''
 
   const problemsById = useMemo(() => new Map(problems.map((p) => [p.id, p])), [problems])
   const participantsById = useMemo(
@@ -315,7 +399,7 @@ export function AdminContestPage() {
     try {
       const rows: ParticipantCsvRow[] = []
       for (const participant of filteredParticipants) {
-        let email = participant.email ?? ''
+        let email = emailForParticipant(participant)
         if (!email) {
           try {
             const snapshot = await getDoc(doc(db, 'users', participant.userId))
@@ -344,10 +428,27 @@ export function AdminContestPage() {
     (p) =>
       queryText.length === 0 ||
       p.displayName.toLowerCase().includes(queryText) ||
-      (p.email ?? '').toLowerCase().includes(queryText),
+      emailForParticipant(p).toLowerCase().includes(queryText),
   )
 
-  if (loading) {
+  // Stats are live only once every listener has reported in (see the
+  // readiness flags above) — until then the page keeps its loading
+  // spinner instead of showing 0 as if it were the real count.
+  const statsReady = participantsReady && submissionsReady
+
+  if (notFound || (!loading && !contest)) {
+    return (
+      <PageContainer>
+        <EmptyState
+          title="Contest not found"
+          description="This contest may have been removed, or the link is incorrect."
+          action={<ButtonLink to="/admin">Back to admin dashboard</ButtonLink>}
+        />
+      </PageContainer>
+    )
+  }
+
+  if (loading || !statsReady) {
     return (
       <PageContainer>
         <Spinner label="Loading contest…" />
@@ -355,7 +456,7 @@ export function AdminContestPage() {
     )
   }
 
-  if (notFound || !contest) {
+  if (!contest) {
     return (
       <PageContainer>
         <EmptyState
@@ -412,6 +513,21 @@ export function AdminContestPage() {
       {error && (
         <p role="alert" className="mt-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">
           {error}
+        </p>
+      )}
+      {liveError && (
+        <p role="alert" className="mt-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">
+          {liveError}{' '}
+          <button
+            type="button"
+            className="font-medium underline underline-offset-2"
+            onClick={() => {
+              setLiveError(null)
+              setListenersNonce((n) => n + 1)
+            }}
+          >
+            Retry loading live data
+          </button>
         </p>
       )}
 
@@ -473,9 +589,11 @@ export function AdminContestPage() {
         </div>
       ) : (
         <>
-          {/* Stats */}
+          {/* Stats — rendered only once every live listener has reported
+              in (statsReady), so these are real database values, never the
+              initial empty snapshot. */}
           <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <StatCard label="Registered participants" value={String(participants.length)} />
+            <StatCard label="Registered participants" value={String(countUniqueParticipants(participants))} />
             <StatCard label="Submissions" value={String(counts.total)} sub="Inside the contest window" />
             <StatCard label="Accepted" value={String(counts.accepted)} sub="Across all problems" />
             <StatCard label="Problems" value={String(contest.contestProblems.length)} />
@@ -834,7 +952,7 @@ export function AdminContestPage() {
           <section className="mt-6 rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">
-                Participants ({participants.length})
+                Participants ({countUniqueParticipants(participants)})
               </h2>
               <div className="flex flex-wrap gap-2">
                 <input
@@ -868,7 +986,7 @@ export function AdminContestPage() {
                             {participant.displayName}
                           </p>
                           <p className="truncate text-xs text-zinc-500 dark:text-zinc-400">
-                            {participant.email ?? 'email not stored'} · joined{' '}
+                            {emailForParticipant(participant) || 'email not stored'} · joined{' '}
                             {participant.joinedAt ? formatDhaka(participant.joinedAt) : '—'}
                           </p>
                         </div>

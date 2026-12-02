@@ -481,3 +481,231 @@ visibility behaviour must be verified after publishing.
   Storage is configured in this project).
 - 11 stale Pending submissions from the Prompt-3 live tests remain in
   Firestore (unrelated to this phase).
+
+---
+
+# Prompt 4.1 — Contest bug fixes (2026-12-03)
+
+Three bugs found by the Prompt 4 live tests (runs 1–3, 2026-12-02/03).
+Nothing was redesigned; the fixes are root-cause fixes in the existing
+components.
+
+## Bug 1 — Stale admin dashboard statistics
+
+**Observed live:** after a participant joined a running contest and
+submitted a correct solution, opening `/admin/contests/:id` showed
+Registered 1 (correct) but Submissions 0 / Accepted 0 / leaderboard
+0 pts. A manual reload then showed the correct values (Submissions 3
+including two earlier failed attempts, Accepted 1, 100 pts). The
+participant contest page showed the correct leaderboard without a
+reload.
+
+**Root cause (found by code inspection):** the admin page rendered its
+stats as soon as the contest document arrived, while the submission
+listeners were still in flight — and the stats were computed from the
+initial empty `submissionsByChunk`, so the first paint showed 0 as if
+it were the final answer. The participants listener is attached at
+mount, so it usually won its race and showed the right count; the
+submission listeners only attach after the contest document loads
+(they depend on `problemIdsKey`), so they lost theirs. A read landing
+in that window shows exactly the observed symptom: participants
+correct, submissions zero. The participant contest page never had this
+bug — it gates its whole render on one-time fetches completing. Two
+contributing defects made it worse: the submissions listeners' error
+handler was a silent `() => undefined`, so a genuinely failed listener
+was indistinguishable from "no submissions" and never recovered; and
+the effect wiped `submissionsByChunk` to `{}` on every run.
+
+**Fix** (`src/pages/AdminContestPage.tsx`):
+- Readiness gating: `participantsReady` / `submissionsReady` flags flip
+  true only when the corresponding listener has delivered its first
+  snapshot (tracked per chunk for the chunked `in` queries, via the new
+  pure `chunkProblemIds` helper in `src/lib/contests.ts`). The page
+  keeps its loading spinner until the contest document, the
+  participants, AND every submission chunk have all reported in — so a
+  0 on screen is always a real 0.
+- Listener errors are surfaced in an error banner with a **Retry**
+  button (re-attaches both listeners via a nonce), instead of silent
+  zeros. A failed listener still marks its side ready so the page
+  renders with the error instead of spinning forever.
+- No full-page reload, no arbitrary delays, no polling: the existing
+  `onSnapshot` infrastructure is kept and made correct.
+
+**Not the cause (ruled out):** the listeners themselves deliver
+correctly — the same queries return the right data after a reload, and
+the contest page's one-time fetch of the same data was correct. No
+composite index is involved (single-field `in` filters), and the
+Firestore cache is in-memory only (no persistence is configured), so
+there is no stale-cache path to fix.
+
+## Bug 2 — Misleading seeded participant counts
+
+**Observed live:** `/contests` showed "CodePath Weekly #11" with 132
+participants, while its admin manage page showed Registered
+participants: 0. The 132 was a seeded placeholder.
+
+**Root cause:** `scripts/seed.mjs` wrote `participantCount: 87 / 42 /
+132 / 58` into the 4 demo contest documents, `mapContest` carried the
+field through, and `ContestCard` rendered it as fact. No code ever
+counted real registrations for the public list.
+
+**Fix:**
+- `src/lib/queries.ts`: new `fetchContestParticipantCounts` — one
+  server-side count query per contest over `contestParticipants`
+  (single-field filter, no composite index). It never throws: a contest
+  whose count cannot be read is omitted and its card hides the count
+  rather than showing a wrong number.
+- `src/components/Cards.tsx`: `ContestCard` takes the live count as an
+  optional prop and renders it only when it is a real number.
+- `src/pages/ContestsPage.tsx`, `src/pages/LandingPage.tsx`,
+  `src/pages/DashboardPage.tsx`: fetch the live counts and pass them
+  to the cards. (The admin contest list never rendered a count.)
+- `src/lib/contests.ts`: new `countUniqueParticipants` — counts
+  distinct `userId`s, so a duplicate registration row can never inflate
+  a displayed count. Used for the displayed counts on the admin
+  dashboard and the contest detail page (both previously used
+  `participants.length`, which was already correct because joins use
+  the deterministic document id `{contestId}_{userId}`).
+- The stored field is gone: removed from the `Contest` type, from
+  `mapContest`, from the wizard's create payload, and from the seed
+  script. The 4 live demo documents still carry the stale field in
+  Firestore, but **nothing reads it anymore**.
+- **Privacy change that makes this work for signed-out visitors:**
+  participant documents no longer store an email address — emails live
+  only in `users/{uid}`, so a registration list can be readable for
+  public contests without exposing emails. The join flow
+  (`ContestDetailPage`) stops writing `email`; the admin page resolves
+  emails from user profiles for search, CSV export, and display (legacy
+  documents that still carry an email keep working).
+- **Rules** (`firestore.rules`): `contestParticipants` reads are now
+  allowed for signed-in users OR for anyone when the contest is a
+  published public contest (new `isPublicContest` helper, `let`
+  binding, fail-closed when the contest document is missing or lacks
+  the fields). The create rule no longer requires `email`.
+
+**Data cleanup still needed (NOT done from this environment):** the
+stale `participantCount` field still sits on the 4 live demo contest
+documents. It is unread and harmless, but for tidiness it can be
+removed with a Firebase console field-delete on each demo contest
+document (delete the `participantCount` field only — do not delete the
+documents). Alternatively, leave it: no code reads it. **Before
+publishing the new rules, confirm no `contestParticipants` document in
+production still carries an `email` field** — the P4 test registrations
+were deleted with their test contests and the demo contests have zero
+registrations, so there should be none; if one exists, delete its
+`email` field first, otherwise the new public-read rule would expose
+it.
+
+**Deploy order — important:** publish the rules BEFORE deploying this
+code. The new join flow omits the `email` field, which the OLD rules
+still require, so deploying the code first would break joining (the
+create would be rejected). Old code + new rules is safe (the extra
+field is allowed); new code + new rules is the intended state.
+
+## Bug 3 — Code editor paste / indentation
+
+**Observed live:** pasting/typing already-indented code into the
+Monaco editor sometimes applied indentation twice, producing
+`IndentationError` and failed submissions (two failed attempts before a
+clean paste succeeded).
+
+**Root cause (verified against the installed monaco-editor 0.58.0
+source):** the editor ran with `autoIndent: 'full'` (the default) and
+no explicit paste settings. Monaco re-indents pasted text through its
+`AutoIndentOnPaste` contribution — but only when `autoIndentOnPaste`
+is true AND `autoIndent` is `'full'`; `autoIndentOnPaste` defaults to
+`false`, so a real clipboard paste was already inserted literally.
+The double-indentation seen in testing came from **simulated typing,
+not a clipboard paste**: the test typed a whole block
+character-by-character, so each Enter auto-indented the new line and
+the typed leading spaces stacked on top of it. That is normal editor
+behaviour (typing spaces after an auto-indent doubles them) and no
+configuration can fix it without disabling auto-indent entirely —
+which the task forbids.
+
+**Fix** (`src/lib/editorOptions.ts`, new; used by
+`src/pages/ProblemDetailPage.tsx`):
+- `autoIndent: 'full'` — Enter keeps auto-indenting from the language
+  rules (Python `:` blocks, C++/Java brackets). Not disabled.
+- `autoIndentOnPaste: false` — set explicitly (not relying on the
+  default) so pasted text is inserted verbatim, with no second indent
+  pass. `autoIndentOnPasteWithinString: false` likewise.
+- `formatOnPaste: false`, `formatOnType: false` — explicit; a format
+  pass on paste would rewrite the pasted indentation too.
+- `detectIndentation: false` — Monaco no longer guesses the tab width
+  from the file content and overrides the configured `tabSize`; the
+  configured width (4 for Python, 2 for C++/Java) is authoritative, so
+  Tab, Shift+Tab, and pasted indentation all use the same width in
+  every language.
+- The "Format code" button (`editor.action.formatDocument`) is
+  unaffected by these options.
+
+**Consequence for testing:** the live regression test must use a real
+paste (Ctrl+V / context menu), not simulated character-by-character
+typing — typing leading spaces after an auto-indent will still stack
+them, in this editor as in VS Code.
+
+## Checks run (local, zero Google calls)
+
+| Check | Command | Result |
+| --- | --- | --- |
+| TypeScript typecheck | `npm run typecheck` | ✅ Pass (0 errors) |
+| Production build | `npm run build` | ✅ Pass |
+| Lint | `npx oxlint` | ✅ 0 errors (17 warnings, same class as pre-existing code) |
+| Offline contest checks | `npm run verify-contests` | ✅ **61/61 passed** (was 40/40) — new section (g): duplicate registrations count once, empty/distinct counts, chunk splitting (0/2/11/25 problems → 0/1/2/3 chunks, ≤10 per chunk, order preserved), full-snapshot counts mirroring the live final check (2 failed + 1 Accepted → total 3, accepted 1), and per-language editor options (C++17/Python 3/Java 17: `autoIndentOnPaste: false`, `autoIndent: 'full'`, `formatOnPaste`/`formatOnType: false`, `detectIndentation: false`, tabSize 4 for Python / 2 for C++/Java) |
+
+Verified by code inspection (stated, not executed live): every UI
+surface that showed a participant count now reads live registrations
+(`ContestCard` via `fetchContestParticipantCounts`; admin dashboard
+and contest detail page via `countUniqueParticipants` over the live
+participant list); the admin dashboard's first-load data path has no
+step that can silently drop a first snapshot (readiness flags per
+listener/chunk, errors surfaced with Retry); the editor options object
+carries the fixed paste/indentation settings for all three languages.
+
+## Firestore rules — NOT yet published (action needed)
+
+Publish `firestore.rules` from the Firebase console (Firestore →
+Rules → paste and Publish) or with the Firebase CLI, **BEFORE
+deploying the new code** (see the deploy-order note in Bug 2 above).
+The rules change is: `contestParticipants` reads for published public
+contests are public; the create rule no longer requires `email`. All
+other rules are unchanged.
+
+## What is still not verified (pending rules publish + deploy + browser)
+
+Run the Prompt 4.1 §4 regression steps live after deploy:
+
+1. Open the admin dashboard without refreshing the browser.
+2. Register a new participant for a contest.
+3. Confirm that the admin dashboard immediately reflects the correct
+   participant count.
+4. Submit a correct solution.
+5. Confirm that submission statistics update on both the admin
+   dashboard and contest page.
+6. Confirm that accepted submission counts are accurate.
+7. Verify that Weekly #11 displays zero participants if it has no
+   registrations.
+8. Verify that duplicate registration does not increase participant
+   counts.
+9. Paste multiline indented C++ code into the editor (real paste,
+   Ctrl+V — see Bug 3).
+10. Confirm that indentation remains correct and the code can be
+    submitted successfully.
+11. End a contest early and verify that its final status and standings
+    remain correct.
+
+Also verify after the rules publish: signed-out visitors can load
+`/contests` and see live participant counts (0 for the demo contests),
+and joining still works (the new code omits the email field the old
+rules required).
+
+## Remaining issues
+
+- The stale `participantCount` field still exists on the 4 live demo
+  contest documents (unread, harmless — see Bug 2 cleanup note).
+- The admin dashboard's first-load spinner now waits for every live
+  listener; on a very slow connection the stats section shows the
+  loading state longer instead of instant (possibly wrong) zeros — a
+  deliberate trade-off, not a bug.
+- The private-contest gate remains UI-level (unchanged from Prompt 4).
