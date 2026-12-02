@@ -1,0 +1,106 @@
+rules_version = '2';
+
+// CodePath Firestore security rules.
+//
+// Role model:
+// - Every authenticated user has a document at users/{uid} with a `role`
+//   field, either "participant" or "admin".
+// - Users create their own profile document on registration. The rules force
+//   the initial role to be "participant" — a client can never grant itself
+//   the admin role. Admins are promoted out-of-band (e.g. from the Firebase
+//   console or a trusted admin script).
+// - Admin-only writes (problems, contests) are gated on the caller's stored
+//   role, never on a value supplied in the request.
+// - Problems are public only once published. Hidden test cases live in a
+//   separate admin-only subcollection (problems/{id}/hiddenTestCases) and are
+//   never returned to participants by any read, query, or API.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // --- Users -------------------------------------------------------------
+    match /users/{userId} {
+      // Anyone signed in can read public profile info.
+      allow read: if isSignedIn();
+      // A user may create ONLY their own document, and only as a participant.
+      allow create: if isOwner(userId)
+        && request.resource.data.role == 'participant'
+        && request.resource.data.email is string;
+      // A user may update their own profile fields, but never their role.
+      // Admins may update any profile (e.g. to promote a user).
+      allow update: if (isOwner(userId)
+          && request.resource.data.role == resource.data.role)
+        || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // --- Problems ----------------------------------------------------------
+    // Published problems are public. Drafts and unpublished problems are
+    // readable only by admins — participants who query the library must
+    // filter on status == "published", and a direct read of a non-published
+    // document is denied. All writes are admin-only.
+    match /problems/{problemId} {
+      allow read: if isAdmin() || resource.data.status == 'published';
+      allow create, update, delete: if isAdmin();
+
+      // --- Hidden test cases ---------------------------------------------
+      // Stored in a separate subcollection so they are never part of the
+      // problem document (and therefore never leak through the public
+      // problem read, the library query, or any submission API). Only
+      // admins can read or write them. Sample test cases live on the
+      // problem document itself (sampleTestCases) and are public.
+      match /hiddenTestCases/{caseId} {
+        allow read, write: if isAdmin();
+      }
+    }
+
+    // --- Contests ----------------------------------------------------------
+    match /contests/{contestId} {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // --- Contest participation --------------------------------------------
+    match /contestParticipants/{docId} {
+      allow read: if isSignedIn();
+      // A participant joins a contest for themselves only.
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid;
+      allow delete: if isOwner(resource.data.userId) || isAdmin();
+      allow update: if isAdmin();
+    }
+
+    // --- Submissions -------------------------------------------------------
+    match /submissions/{submissionId} {
+      // A submission is readable by its owner and by admins.
+      allow read: if isSignedIn()
+        && (resource.data.userId == request.auth.uid || isAdmin());
+      // Participants submit only as themselves. `verdict` and `status` are
+      // set by the platform, not the client — clients may only create a
+      // submission in the "pending" state.
+      allow create: if isSignedIn()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status == 'pending';
+      allow update, delete: if isAdmin();
+    }
+
+    // --- Platform stats (written by trusted seed/admin tooling only) ------
+    match /meta/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+  }
+}

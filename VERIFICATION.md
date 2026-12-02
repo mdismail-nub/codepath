@@ -1,0 +1,225 @@
+# Verification — CodePath foundation phase
+
+Date: 2026-12-02
+
+## Checks run
+
+| Check | Command | Result |
+| --- | --- | --- |
+| TypeScript typecheck | `npm run typecheck` (`tsc --noEmit -p tsconfig.app.json`) | ✅ Pass (0 errors) |
+| Production build | `npm run build` (`tsc -b && vite build`) | ✅ Pass — 66 modules, `dist/` emitted |
+| Preview smoke test | `vite preview` + `curl` | ✅ `200` on `/`, `/problems`, `/login`, `/admin`; correct `<title>` and `#root` mount point in served HTML |
+| Routes present | `src/App.tsx` | ✅ 13 routes: `/`, `/login`, `/register`, `/problems`, `/problems/:id`, `/contests`, `/contests/:id`, `/dashboard`, `/profile`, `/admin`, `*` |
+| Auth wiring | `src/contexts/AuthContext.tsx`, `src/lib/firebase.ts` | ✅ Real Firebase Auth (`createUserWithEmailAndPassword`, `signInWithEmailAndPassword`, `onAuthStateChanged`); role loaded from `users/{uid}`; registration always writes `role: "participant"` with no client role input |
+| Role enforcement | `src/components/ProtectedRoute.tsx`, `firestore.rules` | ✅ `RequireAuth` guards `/dashboard` and `/profile`; `RequireAdmin` guards `/admin` (participants redirect to `/dashboard`). Firestore rules additionally force `role == "participant"` on self-created profiles and gate all problem/contest writes behind the stored admin role |
+| Stats source | `src/lib/queries.ts` | ✅ All dashboard/admin/landing stats come from live Firestore queries (`getCountFromServer`, submission queries) — no hardcoded statistics |
+| Secrets | grep for API keys / `.env` | ✅ `.env.example` contains placeholder values only; no real credentials anywhere in the repo; `.env` is gitignored |
+
+## Live verification with the real Firebase project (2026-12-02)
+
+Project: **CodePath** (`codepath-3c65b`, Spark/free, Analytics OFF). Config is in
+`.env` (gitignored); `.env.example` still holds placeholders only.
+
+Run with `npm run verify-auth` (`scripts/verify-auth.mjs`). It registers a
+throwaway user, exercises the same calls the app makes, then deletes the test
+user. Result: **5 of 7 checks passed.**
+
+| Check | Result |
+| --- | --- |
+| Register (`createUserWithEmailAndPassword`) | ✅ PASS — test user created (uid `YL3gFIHuSfYgNGrCxOXZMgz4iLl1`) |
+| Create `users/{uid}` profile with role `participant` | ❌ FAIL — `permission-denied` |
+| Read profile back, confirm role is `participant` | ❌ FAIL — `permission-denied` |
+| Participant cannot create a problem (admin-only write) | ✅ PASS — `permission-denied` (see caveat below) |
+| Log out (`signOut`) | ✅ PASS |
+| Log in (`signInWithEmailAndPassword`) | ✅ PASS |
+| Log out again | ✅ PASS |
+
+**Why the two failures:** the Firestore database is still running the
+production-mode default rules (`allow read, write: if false`), because
+`firestore.rules` has not been published to the project yet. Every Firestore
+read/write is denied — including the legitimate profile creation the app does
+on registration. This is not an app bug: Auth works end-to-end, and the app
+code is correct. **Publishing the rules is the one remaining step before the
+full flow works.**
+
+Caveat on the "participant cannot create a problem" PASS: it passed because
+*all* writes are currently denied, not because role enforcement was exercised.
+That check must be re-run after the rules are published to prove the role
+rules (rather than the deny-all default) are doing the rejecting.
+
+**Cleanup:** the test Auth user was deleted via the client SDK
+(`deleteUser`). The profile document was never created (its write was
+denied), so there is no leftover Firestore data. No demo/seed data was
+written to this project.
+
+**Admin-route blocking in the UI** (`RequireAdmin` redirecting participants
+from `/admin` to `/dashboard`) was verified by code inspection only — it
+needs a signed-in participant session in a real browser run, which also
+depends on the rules being published first (the guard reads the profile doc).
+
+## Firestore rules — NOT yet published (action needed)
+
+Publishing was not possible from this environment:
+
+- `firebase` CLI is not installed, and there is no stored Firebase login
+  (`~/.config/configstore/firebase-tools.json` absent), no `gcloud`, and no
+  `GOOGLE_APPLICATION_CREDENTIALS`.
+- `firebase login` requires an interactive browser OAuth flow, which this
+  environment cannot complete.
+
+To publish, from any machine where the Firebase CLI is logged in as a project
+owner/member (or from the Firebase console → Firestore → Rules → paste and
+Publish):
+
+```bash
+cd ~/workspace/codepath
+firebase deploy --only firestore:rules --project codepath-3c65b
+```
+
+After publishing, re-run `npm run verify-auth` (expect 7/7) and then
+`npm run seed` for the demo problems/contests.
+
+## What is still not verified (pending rules publish)
+
+Live registration, login, and logout **were** verified against the real
+project (see above). Still outstanding, blocked only on publishing
+`firestore.rules`:
+
+1. Profile-doc creation on registration and role read-back (`npm run verify-auth` should reach 7/7).
+2. Role-based Firestore enforcement (participant write rejection *by the rules*, not the deny-all default).
+3. `npm run seed` for demo problems/contests.
+4. A browser run of `npm run dev`: register, log out, log back in, browse
+   problems/contests, submit a solution (stored as `pending`), confirm
+   `/admin` redirects a participant to `/dashboard`, and — after promoting
+   the account to `admin` in the console — create a problem and a contest
+   from the admin dashboard.
+
+## Known limitations of this phase (by design)
+
+- No judging engine: submissions are stored with status `pending`; no verdicts are produced.
+- No live contest scoring/standings beyond the participant list.
+- Contests are created with an empty problem list (attaching problems comes in a later phase).
+- No email verification or password reset flows yet.
+
+## Post-rules update (2026-12-02, after rules published)
+
+- `npm run verify-auth`: **7/7 checks passed** — register, profile create with role
+  `participant`, profile read-back, participant blocked from creating a problem
+  (now genuinely by the role rules), logout, login, logout again.
+- Seed script fixed to sign in as admin (`SEED_ADMIN_EMAIL` /
+  `SEED_ADMIN_PASSWORD` in `.env`, gitignored); admin account created in the
+  Firebase console for mdismailpcc0@gmail.com (role `admin`).
+- `npm run seed`: **8 demo problems + 4 demo contests** live in Firestore.
+- Leftover test profile doc from the first verify-auth run was deleted from
+  the console; `users` now holds only the admin document.
+- Still open: UI-level browser check of the participant → `/admin` redirect
+  and the admin create forms. Needs the app on a public URL (deploy) or a
+  local dev run in a browser that can reach this machine.
+
+---
+
+# Prompt 2 — Problem Management System (2026-12-02)
+
+## What was built
+
+- **Data model** (`src/lib/types.ts`): `Problem` now carries `problemCode`
+  (unique, e.g. `CP-1001`), `inputFormat`, `outputFormat`, `constraints`,
+  `sampleTestCases` (with explanations, on the problem document),
+  `points`, `status` (`draft` | `published` | `unpublished`), `createdBy`,
+  `updatedAt`, and denormalised `sampleTestCaseCount` /
+  `hiddenTestCaseCount`. Hidden cases are a separate type (`HiddenTestCase`).
+- **Firestore rules** (`firestore.rules`): problems are publicly readable
+  only when `status == 'published'`; drafts/unpublished are admin-only.
+  `problems/{id}/hiddenTestCases` is admin-only for read and write. Sample
+  cases live on the problem document, so no extra rule is needed for them.
+- **Problem library** (`src/pages/ProblemsPage.tsx`): table with problem ID,
+  title, difficulty badge, tags, acceptance rate, total submissions, and
+  per-user solved status (Solved / Attempted / —, from accepted submissions).
+  Search by title or problem ID, difficulty + topic filters, sorting (newest,
+  title, difficulty, acceptance, submissions), pagination (10/page).
+  Admins see all statuses with a status badge and a status filter.
+- **Problem detail** (`src/pages/ProblemDetailPage.tsx`): two-column layout —
+  full statement (description, input/output format, constraints, sample cases
+  with explanations) on the left; limits/points card + submit form on the
+  right. Solved/attempted badges for the signed-in user. Drafts/unpublished
+  show a "not available" state to participants; admins see a preview banner
+  with an Edit link. Hidden test cases are never rendered.
+- **Admin management** (`src/pages/AdminProblemsPage.tsx`,
+  `src/components/ProblemForm.tsx`, `src/components/ConfirmModal.tsx`):
+  list with edit / publish-unpublish / delete (styled confirmation modal),
+  create/edit form with inline validation (title, description, problemCode
+  required + unique, ≥1 sample case, limits > 0, points ≥ 0), auto-suggested
+  problem code, tag chips, sample cases (input/output/explanation, move to
+  hidden) and hidden cases (paste, per-field file upload, bulk `.in`/`.out`
+  pair upload, move to sample). Reachable from the Admin dashboard
+  "Problems" tab and the `/admin/problems` route.
+- **Seed** (`scripts/seed.mjs`): the 8 demo problems now carry the full new
+  fields (CP-1001…CP-1008, full statement sections, 2 samples + 2 hidden
+  each, points, published, `isDemo: true`). Upsert by slug (problems) and
+  title (contests) with deterministic hidden-case ids — re-running does not
+  duplicate. Verified: exactly 8 problems in Firestore, all demo, no
+  duplicates, no stray test problems.
+
+## Checks run
+
+| Check | Command | Result |
+| --- | --- | --- |
+| TypeScript typecheck | `npm run typecheck` | ✅ Pass (0 errors) |
+| Production build | `npm run build` | ✅ Pass |
+| Preview smoke test | `vite preview` + `curl` | ✅ 200 on `/`, `/problems`, `/login`, `/admin`, `/admin/problems` |
+| Live verification | `npm run verify-problems` | ⚠️ 10/15 — see below |
+
+## Live verification — `npm run verify-problems` (2026-12-02): 10/15
+
+Passing: admin creates a draft problem; participant registration/profile;
+participant create-problem rejected; library query excludes drafts;
+admin publish; participant reads published problem + samples; library query
+includes it once published; admin edit (title + points); admin unpublish;
+admin deletes the problem document. Cleanup removed the throwaway participant
+and its profile; no test data remains.
+
+Failing — all five depend on the updated `firestore.rules`, which are NOT
+yet published (the live project still runs the phase-1 rules):
+
+| Check | Why it fails today |
+| --- | --- |
+| admin: create 2 hidden test cases | Phase-1 rules have no match for the `hiddenTestCases` subcollection → permission-denied |
+| participant: hidden test case read rejected | No hidden cases exist to read (consequence of the above) |
+| participant: draft problem read rejected | Phase-1 rules allow public read of ALL problems |
+| participant: unpublished problem read rejected | Same as above |
+| admin: delete hidden test cases | Cannot list the subcollection under phase-1 rules |
+
+After publishing the updated rules, re-run `npm run verify-problems`
+(expect 15/15) and `npm run seed` (writes the 16 demo hidden test cases —
+the seed currently warns and exits non-zero for that step only).
+
+## Known transient inconsistency (until rules are published + seed re-run)
+
+The seeded problem documents already carry `hiddenTestCaseCount: 2`, but the
+hidden-case documents themselves could not be written yet. The admin
+problems list therefore shows "2 hidden" while the hidden-case editor loads
+0 cases for a demo problem. This resolves itself on the post-publish seed
+re-run; no action beyond that is needed.
+
+## What is still not verified (pending rules publish + browser)
+
+1. `npm run verify-problems` at 15/15 after the rules publish.
+2. A browser run: library search/filter/sort/pagination, problem detail
+   rendering, admin create/edit/publish/delete flows in the UI, and the
+   participant → draft "not available" state. Needs a public URL (deploy)
+   or a local dev run in a browser that can reach this machine.
+
+## Prompt 2 update (2026-12-02, after phase-2 rules published)
+
+- Updated `firestore.rules` published (published-only problem reads,
+  admin-only `hiddenTestCases` subcollection).
+- `npm run verify-problems`: **15/15 checks passed** — admin create/publish/
+  edit/unpublish/delete, participant blocked from creating problems, from
+  reading drafts/unpublished problems, and from reading hidden test cases;
+  participant can read published problems + samples; library query excludes
+  drafts and includes published problems.
+- `npm run seed` re-run: 8 demo problems + 4 demo contests live, hidden demo
+  cases now written (resolves the earlier "2 hidden / 0 loaded" mismatch).
+- Still open: UI-level browser check of library search/filter/sort/pagination,
+  detail rendering, and admin forms in the browser — needs a public URL
+  (deploy) or a local dev run in a browser that can reach this machine.
