@@ -5,7 +5,7 @@ import { ContestCard, ProblemCard } from '../components/Cards'
 import { PageContainer } from '../components/Layout'
 import { EmptyState, Spinner, StatCard } from '../components/StatCard'
 import { useAuth } from '../contexts/AuthContext'
-import { fetchContests, fetchProblems, fetchUserStats, fetchUserSubmissions } from '../lib/queries'
+import { fetchPublicContests, fetchProblems, fetchUserStats, fetchUserSubmissions } from '../lib/queries'
 import { SUBMISSION_STATUS_CLASS, SUBMISSION_STATUS_LABEL } from '../lib/judge'
 import type { Contest, Problem, Submission } from '../lib/types'
 
@@ -32,7 +32,7 @@ export function DashboardPage() {
         const [userStats, submissions, allContests, allProblems] = await Promise.all([
           fetchUserStats(uid).catch(() => null),
           fetchUserSubmissions(uid, 5).catch(() => null),
-          fetchContests().catch(() => [] as Contest[]),
+          fetchPublicContests().catch(() => [] as Contest[]),
           fetchProblems().catch(() => [] as Problem[]),
         ])
         if (cancelled) return

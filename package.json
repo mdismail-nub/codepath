@@ -13,7 +13,8 @@
     "lint": "oxlint",
     "preview": "vite preview",
     "verify-dashboard": "node --env-file=.env scripts/verify-dashboard.mjs",
-    "verify-judge": "node --env-file=.env scripts/verify-judge.mjs"
+    "verify-judge": "node --env-file=.env scripts/verify-judge.mjs",
+    "verify-contests": "node scripts/verify-contests.mjs"
   },
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",

@@ -4,7 +4,7 @@ import { ButtonLink } from '../components/Button'
 import { ContestCard, ProblemCard } from '../components/Cards'
 import { ConfigNotice } from '../components/ConfigNotice'
 import { isFirebaseConfigured } from '../lib/firebase'
-import { countDocuments, countPublishedProblems, fetchContests, fetchProblems } from '../lib/queries'
+import { countDocuments, countPublishedProblems, fetchPublicContests, fetchProblems } from '../lib/queries'
 import type { Contest, Problem } from '../lib/types'
 import { StatCard, Spinner } from '../components/StatCard'
 
@@ -36,7 +36,7 @@ export function LandingPage() {
             countDocuments('contests').catch(() => null),
             countDocuments('submissions').catch(() => null),
             fetchProblems().catch(() => [] as Problem[]),
-            fetchContests().catch(() => [] as Contest[]),
+            fetchPublicContests().catch(() => [] as Contest[]),
           ])
         if (cancelled) return
         setStats({

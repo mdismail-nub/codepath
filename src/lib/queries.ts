@@ -11,7 +11,14 @@ import {
   type DocumentData,
 } from 'firebase/firestore'
 import { db } from './firebase'
-import type { Contest, HiddenTestCase, Problem, Submission } from './types'
+import { letterForIndex } from './contests'
+import type {
+  Contest,
+  ContestParticipant,
+  HiddenTestCase,
+  Problem,
+  Submission,
+} from './types'
 
 /**
  * Read helpers. Every statistic shown in the UI is computed from live
@@ -151,11 +158,135 @@ export async function fetchUserProblemSubmissions(
   return snapshot.docs.map((d) => ({ id: d.id, ...d.data() }) as Submission)
 }
 
+/** Maps a raw contest document to the Contest type, tolerating documents
+ *  written before the contest-management phase (missing lifecycle,
+ *  visibility, registration deadline, and contestProblems fields). */
+export function mapContest(id: string, raw: DocumentData): Contest {
+  const problemIds: string[] = Array.isArray(raw.problemIds) ? raw.problemIds : []
+  const rawEntries = Array.isArray(raw.contestProblems) ? raw.contestProblems : null
+  const contestProblems =
+    rawEntries !== null
+      ? rawEntries
+          .map((entry: DocumentData, index: number) => ({
+            problemId: String(entry.problemId ?? ''),
+            letter:
+              typeof entry.letter === 'string' && entry.letter
+                ? entry.letter
+                : letterForIndex(index),
+            points: typeof entry.points === 'number' ? entry.points : 0,
+            order: typeof entry.order === 'number' ? entry.order : index,
+            availableAt: entry.availableAt ?? null,
+          }))
+          .filter((entry: { problemId: string }) => entry.problemId.length > 0)
+      : problemIds.map((problemId, index) => ({
+          problemId,
+          letter: letterForIndex(index),
+          points: 0,
+          order: index,
+          availableAt: null,
+        }))
+  return {
+    id,
+    title: raw.title ?? 'Untitled contest',
+    description: raw.description ?? '',
+    status: raw.status ?? 'upcoming',
+    startAt: raw.startAt ?? null,
+    endAt: raw.endAt ?? null,
+    durationMinutes: typeof raw.durationMinutes === 'number' ? raw.durationMinutes : 0,
+    participantCount:
+      typeof raw.participantCount === 'number' ? raw.participantCount : 0,
+    problemIds,
+    isDemo: raw.isDemo === true,
+    createdAt: raw.createdAt ?? null,
+    lifecycle: raw.lifecycle ?? 'published',
+    visibility: raw.visibility ?? 'public',
+    registrationDeadline: raw.registrationDeadline ?? null,
+    bannerUrl: typeof raw.bannerUrl === 'string' ? raw.bannerUrl : undefined,
+    accessCodeHash: typeof raw.accessCodeHash === 'string' ? raw.accessCodeHash : null,
+    passwordHash: typeof raw.passwordHash === 'string' ? raw.passwordHash : null,
+    contestProblems,
+  }
+}
+
+/** Every contest, regardless of lifecycle/visibility. Admins only — the
+ *  rules reject this query for anyone else. */
 export async function fetchContests(): Promise<Contest[]> {
   const snapshot = await getDocs(
     query(collection(db, 'contests'), orderBy('startAt', 'asc')),
   )
-  return snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }) as Contest)
+  return snapshot.docs.map((doc) => mapContest(doc.id, doc.data()))
+}
+
+/**
+ * Public contest list: published + public only. The two equality filters
+ * match the Firestore rule, so the query is permitted for signed-out
+ * visitors; drafts and private contests never appear. Sorted client-side
+ * by start time (no composite index needed).
+ */
+export async function fetchPublicContests(): Promise<Contest[]> {
+  const snapshot = await getDocs(
+    query(
+      collection(db, 'contests'),
+      where('lifecycle', '==', 'published'),
+      where('visibility', '==', 'public'),
+    ),
+  )
+  const contests = snapshot.docs.map((doc) => mapContest(doc.id, doc.data()))
+  contests.sort((a, b) => (a.startAt?.toMillis() ?? 0) - (b.startAt?.toMillis() ?? 0))
+  return contests
+}
+
+/** Single contest by document id. Returns null when missing or unreadable
+ *  (e.g. a participant opening a draft, or a visitor opening a private
+ *  contest — the rule denies the read). */
+export async function fetchContestById(id: string): Promise<Contest | null> {
+  const snapshot = await getDoc(doc(db, 'contests', id))
+  if (!snapshot.exists()) return null
+  return mapContest(snapshot.id, snapshot.data())
+}
+
+/** Registered participants of one contest, oldest join first. */
+export async function fetchContestParticipants(
+  contestId: string,
+): Promise<ContestParticipant[]> {
+  const snapshot = await getDocs(
+    query(collection(db, 'contestParticipants'), where('contestId', '==', contestId)),
+  )
+  const list = snapshot.docs.map(
+    (doc) => ({ id: doc.id, ...doc.data() }) as ContestParticipant,
+  )
+  list.sort((a, b) => (a.joinedAt?.toMillis() ?? 0) - (b.joinedAt?.toMillis() ?? 0))
+  return list
+}
+
+/**
+ * Submissions belonging to a contest: problem in the contest's problem
+ * list AND created inside [startAt, endAt]. The `in` filter is chunked
+ * (max 10 values per query) and the time window is applied client-side,
+ * so no composite index is needed. Admins can read every submission;
+ * participants can only read their own, so this throws permission-denied
+ * for a participant when the contest has other participants' submissions
+ * — callers must handle that (see ContestDetailPage).
+ */
+export async function fetchContestSubmissions(contest: Contest): Promise<Submission[]> {
+  const problemIds = contest.contestProblems.map((p) => p.problemId)
+  if (problemIds.length === 0) return []
+  const results: Submission[] = []
+  for (let i = 0; i < problemIds.length; i += 10) {
+    const chunk = problemIds.slice(i, i + 10)
+    const snapshot = await getDocs(
+      query(collection(db, 'submissions'), where('problemId', 'in', chunk)),
+    )
+    snapshot.docs.forEach((doc) => results.push({ id: doc.id, ...doc.data() } as Submission))
+  }
+  const start = contest.startAt?.toMillis() ?? 0
+  const end = contest.endAt?.toMillis() ?? Number.POSITIVE_INFINITY
+  return results
+    .filter((submission) => {
+      const created = submission.createdAt?.toMillis() ?? 0
+      return created >= start && created <= end
+    })
+    .sort((a, b) => (a.createdAt?.toMillis() ?? 0) - (b.createdAt?.toMillis() ?? 0))
 }
 
 export async function fetchUserSubmissions(userId: string, max = 10): Promise<Submission[]> {

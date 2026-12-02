@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
-import { ContestCard, formatDate } from '../components/Cards'
+import { ContestCard } from '../components/Cards'
 import { ConfigNotice } from '../components/ConfigNotice'
 import { PageContainer } from '../components/Layout'
 import { EmptyState, Spinner } from '../components/StatCard'
-import { fetchContests } from '../lib/queries'
+import { computeDisplayStatus } from '../lib/contests'
+import { fetchPublicContests } from '../lib/queries'
+import { formatDhaka } from '../lib/time'
 import type { Contest } from '../lib/types'
 
 type Filter = 'all' | 'upcoming' | 'running' | 'ended'
@@ -16,7 +18,8 @@ export function ContestsPage() {
 
   useEffect(() => {
     let cancelled = false
-    fetchContests()
+    // Public list only: drafts and private contests never appear here.
+    fetchPublicContests()
       .then((data) => {
         if (!cancelled) setContests(data)
       })
@@ -31,7 +34,8 @@ export function ContestsPage() {
     }
   }, [])
 
-  const filtered = filter === 'all' ? contests : contests.filter((c) => c.status === filter)
+  const filtered =
+    filter === 'all' ? contests : contests.filter((c) => computeDisplayStatus(c) === filter)
 
   return (
     <PageContainer>
@@ -94,7 +98,7 @@ export function ContestsPage() {
       )}
 
       <p className="mt-8 text-xs text-zinc-400 dark:text-zinc-500">
-        Times shown in your local timezone. {filtered.length > 0 && `Next contest starts ${formatDate(filtered[0].startAt)}.`}
+        All times shown in Asia/Dhaka. {filtered.length > 0 && `Next contest starts ${formatDhaka(filtered[0].startAt)}.`}
       </p>
     </PageContainer>
   )

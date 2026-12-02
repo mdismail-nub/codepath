@@ -1,14 +1,28 @@
-import { addDoc, collection, serverTimestamp, Timestamp } from 'firebase/firestore'
-import { useEffect, useState, type FormEvent } from 'react'
-import { Button } from '../components/Button'
+import { useEffect, useState } from 'react'
+import { Badge } from '../components/Badge'
+import { Button, ButtonLink } from '../components/Button'
+import { ContestWizard } from '../components/ContestWizard'
 import { PageContainer } from '../components/Layout'
 import { EmptyState, Spinner, StatCard } from '../components/StatCard'
-import { db } from '../lib/firebase'
-import { countDocuments, fetchRecentSubmissions } from '../lib/queries'
-import type { Submission } from '../lib/types'
+import { computeDisplayStatus, copyText, getLifecycle } from '../lib/contests'
+import { countDocuments, fetchContests, fetchRecentSubmissions } from '../lib/queries'
+import { formatDhaka } from '../lib/time'
+import type { Contest, Submission } from '../lib/types'
 import { AdminProblemsPage } from './AdminProblemsPage'
 
-type Tab = 'overview' | 'problems' | 'new-contest'
+type Tab = 'overview' | 'problems' | 'contests' | 'new-contest'
+
+const statusTone = {
+  upcoming: 'blue',
+  running: 'green',
+  ended: 'zinc',
+} as const
+
+const lifecycleTone = {
+  draft: 'amber',
+  published: 'green',
+  cancelled: 'red',
+} as const
 
 export function AdminDashboard() {
   const [tab, setTab] = useState<Tab>('overview')
@@ -16,6 +30,9 @@ export function AdminDashboard() {
   const [counts, setCounts] = useState({ users: 0, problems: 0, contests: 0, submissions: 0 })
   const [recent, setRecent] = useState<Submission[]>([])
   const [error, setError] = useState<string | null>(null)
+  const [created, setCreated] = useState<{ accessCode?: string; inviteUrl: string } | null>(null)
+  const [createdTitle, setCreatedTitle] = useState('')
+  const [copied, setCopied] = useState<string | null>(null)
 
   const refresh = async () => {
     try {
@@ -39,6 +56,13 @@ export function AdminDashboard() {
     refresh()
   }, [])
 
+  const handleCopy = async (key: string, text: string) => {
+    if (await copyText(text)) {
+      setCopied(key)
+      window.setTimeout(() => setCopied(null), 2000)
+    }
+  }
+
   return (
     <PageContainer>
       <h1 className="text-3xl font-bold tracking-tight text-zinc-900 dark:text-white">
@@ -53,6 +77,7 @@ export function AdminDashboard() {
           [
             ['overview', 'Overview'],
             ['problems', 'Problems'],
+            ['contests', 'Contests'],
             ['new-contest', 'Create contest'],
           ] as [Tab, string][]
         ).map(([value, label]) => (
@@ -134,100 +159,192 @@ export function AdminDashboard() {
           <AdminProblemsPage />
         </div>
       )}
-      {tab === 'new-contest' && <CreateContestForm onCreated={refresh} />}
+
+      {tab === 'contests' && (
+        <div className="mt-6">
+          <AdminContestList onCreate={() => setTab('new-contest')} />
+        </div>
+      )}
+
+      {tab === 'new-contest' && (
+        <div className="mt-6 max-w-3xl">
+          {created ? (
+            <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-6 dark:border-emerald-800 dark:bg-emerald-950">
+              <h2 className="text-lg font-semibold text-emerald-800 dark:text-emerald-200">
+                Contest “{createdTitle}” created
+              </h2>
+              <p className="mt-1 text-sm text-emerald-700 dark:text-emerald-300">
+                Share the invitation link with participants. They log in or
+                register, then join from the contest page.
+              </p>
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                <code className="min-w-0 flex-1 break-all rounded-lg bg-white px-3 py-2 font-mono text-xs text-zinc-700 dark:bg-zinc-900 dark:text-zinc-200">
+                  {created.inviteUrl}
+                </code>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => void handleCopy('link', created.inviteUrl)}
+                >
+                  {copied === 'link' ? 'Copied ✓' : 'Copy invitation link'}
+                </Button>
+              </div>
+              {created.accessCode && (
+                <div className="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-4 dark:border-amber-800 dark:bg-amber-950">
+                  <p className="text-sm font-semibold text-amber-800 dark:text-amber-200">
+                    Access code — shown once
+                  </p>
+                  <p className="mt-1 text-sm text-amber-700 dark:text-amber-300">
+                    Save this code somewhere safe. It cannot be recovered later
+                    — only its hash is stored. The invitation link above
+                    already includes it.
+                  </p>
+                  <div className="mt-3 flex flex-wrap items-center gap-3">
+                    <code className="rounded-lg bg-white px-4 py-2 font-mono text-lg font-bold tracking-widest text-zinc-900 dark:bg-zinc-900 dark:text-white">
+                      {created.accessCode}
+                    </code>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => void handleCopy('code', created.accessCode as string)}
+                    >
+                      {copied === 'code' ? 'Copied ✓' : 'Copy code'}
+                    </Button>
+                  </div>
+                </div>
+              )}
+              <div className="mt-5 flex flex-wrap gap-2">
+                <Button onClick={() => setTab('contests')}>Manage contests</Button>
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    setCreated(null)
+                    setCreatedTitle('')
+                  }}
+                >
+                  Create another contest
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <ContestWizard
+              onSaved={(_contestId, createdInfo, title) => {
+                setCreated(createdInfo)
+                setCreatedTitle(title ?? '')
+                refresh()
+              }}
+              onCancel={() => setTab('contests')}
+            />
+          )}
+        </div>
+      )}
     </PageContainer>
   )
 }
 
-const inputClass =
-  'mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-500 focus:outline-none focus:ring-2 focus:ring-zinc-200 dark:border-zinc-700 dark:bg-zinc-950 dark:text-white dark:focus:ring-zinc-700'
-
-function CreateContestForm({ onCreated }: { onCreated: () => void }) {
-  const [title, setTitle] = useState('')
-  const [description, setDescription] = useState('')
-  const [startAt, setStartAt] = useState('')
-  const [endAt, setEndAt] = useState('')
-  const [durationMinutes, setDurationMinutes] = useState(120)
-  const [submitting, setSubmitting] = useState(false)
-  const [message, setMessage] = useState<string | null>(null)
+function AdminContestList({ onCreate }: { onCreate: () => void }) {
+  const [contests, setContests] = useState<Contest[]>([])
+  const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
-  const handleSubmit = async (event: FormEvent) => {
-    event.preventDefault()
-    setError(null)
-    setMessage(null)
-    if (!startAt || !endAt) {
-      setError('Please choose a start and end time.')
-      return
-    }
-    if (new Date(endAt) <= new Date(startAt)) {
-      setError('The end time must be after the start time.')
-      return
-    }
-    setSubmitting(true)
-    try {
-      await addDoc(collection(db, 'contests'), {
-        title: title.trim(),
-        description: description.trim(),
-        status: new Date(startAt) > new Date() ? 'upcoming' : 'running',
-        startAt: Timestamp.fromDate(new Date(startAt)),
-        endAt: Timestamp.fromDate(new Date(endAt)),
-        durationMinutes,
-        participantCount: 0,
-        problemIds: [],
-        isDemo: false,
-        createdAt: serverTimestamp(),
+  useEffect(() => {
+    let cancelled = false
+    fetchContests()
+      .then((data) => {
+        if (!cancelled) setContests(data)
       })
-      setMessage(`Contest “${title.trim()}” created.`)
-      setTitle('')
-      setDescription('')
-      setStartAt('')
-      setEndAt('')
-      onCreated()
-    } catch {
-      setError('Could not create the contest. Check your permissions and try again.')
-    } finally {
-      setSubmitting(false)
+      .catch(() => {
+        if (!cancelled) setError('Could not load contests.')
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
     }
-  }
+  }, [])
 
   return (
-    <form
-      onSubmit={handleSubmit}
-      className="mt-6 max-w-2xl rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900"
-    >
-      <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">Create a contest</h2>
-      <div className="mt-4 space-y-4">
+    <div>
+      <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <label htmlFor="contest-title" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">Title</label>
-          <input id="contest-title" required value={title} onChange={(e) => setTitle(e.target.value)} placeholder="CodePath Weekly #1" className={inputClass} />
+          <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">Contests</h2>
+          <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
+            Drafts are visible only to admins. Publish a contest to let
+            participants join it.
+          </p>
         </div>
-        <div>
-          <label htmlFor="contest-description" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">Description</label>
-          <textarea id="contest-description" rows={4} required value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What is this contest about?" className={inputClass} />
-        </div>
-        <div className="grid gap-4 sm:grid-cols-2">
-          <div>
-            <label htmlFor="contest-start" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">Start time</label>
-            <input id="contest-start" type="datetime-local" required value={startAt} onChange={(e) => setStartAt(e.target.value)} className={inputClass} />
-          </div>
-          <div>
-            <label htmlFor="contest-end" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">End time</label>
-            <input id="contest-end" type="datetime-local" required value={endAt} onChange={(e) => setEndAt(e.target.value)} className={inputClass} />
-          </div>
-        </div>
-        <div>
-          <label htmlFor="contest-duration" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">Duration (minutes)</label>
-          <input id="contest-duration" type="number" min={15} step={15} required value={durationMinutes} onChange={(e) => setDurationMinutes(Number(e.target.value))} className={inputClass} />
-        </div>
-        {message && <p role="status" className="rounded-lg bg-emerald-50 px-3 py-2 text-sm text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">{message}</p>}
-        {error && <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">{error}</p>}
-        <Button type="submit" disabled={submitting}>{submitting ? 'Creating…' : 'Create contest'}</Button>
-        <p className="text-xs text-zinc-400 dark:text-zinc-500">
-          Problems are attached to a contest in a later phase; for now contests are created with
-          an empty problem list.
-        </p>
+        <Button onClick={onCreate}>+ New contest</Button>
       </div>
-    </form>
+
+      {error && (
+        <p role="alert" className="mt-4 rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">
+          {error}
+        </p>
+      )}
+
+      {loading ? (
+        <Spinner label="Loading contests…" />
+      ) : contests.length === 0 ? (
+        <div className="mt-6">
+          <EmptyState
+            title="No contests yet"
+            description="Create your first contest — the wizard walks you through details, schedule, problems, and access."
+            action={<Button onClick={onCreate}>+ New contest</Button>}
+          />
+        </div>
+      ) : (
+        <ul className="mt-6 space-y-3">
+          {contests.map((contest) => {
+            const displayStatus = computeDisplayStatus(contest)
+            const lifecycle = getLifecycle(contest)
+            return (
+              <li
+                key={contest.id}
+                className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-200 bg-white px-5 py-4 dark:border-zinc-800 dark:bg-zinc-900"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="truncate text-base font-semibold text-zinc-900 dark:text-white">
+                      {contest.title}
+                    </p>
+                    <Badge tone={lifecycleTone[lifecycle]}>
+                      {lifecycle === 'draft'
+                        ? 'Draft'
+                        : lifecycle === 'cancelled'
+                          ? 'Cancelled'
+                          : 'Published'}
+                    </Badge>
+                    <Badge tone={statusTone[displayStatus]}>
+                      {displayStatus === 'running'
+                        ? 'Live now'
+                        : displayStatus === 'upcoming'
+                          ? 'Upcoming'
+                          : 'Ended'}
+                    </Badge>
+                    {contest.visibility === 'private' && (
+                      <Badge tone="blue">Private</Badge>
+                    )}
+                  </div>
+                  <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
+                    {formatDhaka(contest.startAt)} → {formatDhaka(contest.endAt)} ·{' '}
+                    {contest.durationMinutes} min · {contest.contestProblems.length}{' '}
+                    problem{contest.contestProblems.length === 1 ? '' : 's'}
+                  </p>
+                </div>
+                <div className="flex gap-2">
+                  <ButtonLink to={`/admin/contests/${contest.id}`} variant="outline" size="sm">
+                    Manage
+                  </ButtonLink>
+                  <ButtonLink to={`/contests/${contest.id}`} variant="secondary" size="sm">
+                    View page →
+                  </ButtonLink>
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </div>
   )
 }

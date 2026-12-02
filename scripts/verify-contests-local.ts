@@ -1,0 +1,318 @@
+/**
+ * CodePath contest management LOCAL verification (Prompt 4).
+ *
+ * Runs with ZERO Google calls: no tokeninfo, no Identity Toolkit
+ * sign-in, no Firestore access, no network at all. It tests the pure
+ * logic in src/lib/time.ts and src/lib/contests.ts:
+ *
+ *   (a) Asia/Dhaka wall-time conversion — including a case where the
+ *       result differs from the naive browser-local interpretation, and
+ *       a DST-free sanity check (same +06:00 offset in January and July);
+ *   (b) problem letter auto-assignment, reorder, and points defaulting;
+ *   (c) leaderboard computation — distinct-problem points, duplicate
+ *       Accepted handling, time-window filtering, and the tie-break;
+ *   (d) participant CSV generation (escaping, Dhaka times);
+ *   (e) SHA-256 hashing of access codes / passwords (WebCrypto path the
+ *       app uses) against node:crypto digests, plus wrong-code rejection;
+ *   (f) display status and public visibility, including legacy documents
+ *       that lack the new fields.
+ *
+ * Run:  npx tsx scripts/verify-contests-local.ts
+ * (invoked by `npm run verify-contests`.)
+ *
+ * What this does NOT test (needs production): the Firestore rules
+ * (draft/private visibility, participant create validation), the live
+ * wizard / manage / join flows in a browser, and the onSnapshot live
+ * updates. See VERIFICATION.md for the browser checklist.
+ */
+import { createHash } from 'node:crypto'
+import {
+  computeDisplayStatus,
+  computeLeaderboard,
+  contestInviteUrl,
+  countContestSubmissions,
+  generateAccessCode,
+  getLifecycle,
+  hashAccessCode,
+  hashContestPassword,
+  isPubliclyVisible,
+  letterForIndex,
+  normalizeContestProblems,
+  buildParticipantCsv,
+  verifyAccessCode,
+  verifyContestPassword,
+  sha256Hex,
+} from '../src/lib/contests.ts'
+import {
+  dhakaOffsetMs,
+  dhakaWallToDate,
+  formatDhaka,
+  toDatetimeLocalDhaka,
+} from '../src/lib/time.ts'
+import type { Timestamp } from 'firebase/firestore'
+
+let passed = 0
+let failed = 0
+const failures: string[] = []
+function check(name: string, ok: boolean, detail = '') {
+  if (ok) {
+    passed++
+    console.log(`PASS  ${name}${detail ? ` — ${detail}` : ''}`)
+  } else {
+    failed++
+    failures.push(name)
+    console.log(`FAIL  ${name}${detail ? ` — ${detail}` : ''}`)
+  }
+}
+
+function fakeTimestamp(ms: number): Timestamp {
+  return { toMillis: () => ms, toDate: () => new Date(ms) } as unknown as Timestamp
+}
+
+// --- (a) Asia/Dhaka wall-time conversion -----------------------------------
+
+const HOUR = 3_600_000
+check(
+  'dhaka: 10:00 wall time is 04:00 UTC',
+  dhakaWallToDate('2026-12-03T10:00')?.toISOString() === '2026-12-03T04:00:00.000Z',
+  dhakaWallToDate('2026-12-03T10:00')?.toISOString(),
+)
+check(
+  'dhaka: differs from the UTC interpretation by exactly 6h',
+  (() => {
+    const dhaka = dhakaWallToDate('2026-12-03T10:00')?.getTime() ?? 0
+    // Compare against the wall time read as UTC (10:00Z), not against
+    // `new Date('2026-12-03T10:00')`: the latter is machine-local, so on a
+    // machine already set to Asia/Dhaka it coincides with the Dhaka result
+    // and the difference would be 0. Pinning the comparison to UTC keeps
+    // this check deterministic on any machine.
+    const asUtc = Date.parse('2026-12-03T10:00:00Z')
+    return asUtc - dhaka === 6 * HOUR
+  })(),
+)
+check(
+  'dhaka: offset is +06:00 in January (no DST)',
+  dhakaOffsetMs(Date.UTC(2026, 0, 15, 12)) === 6 * HOUR,
+)
+check(
+  'dhaka: offset is +06:00 in July (no DST)',
+  dhakaOffsetMs(Date.UTC(2026, 6, 15, 12)) === 6 * HOUR,
+)
+check(
+  'dhaka: datetime-local round-trip',
+  toDatetimeLocalDhaka(dhakaWallToDate('2026-12-03T10:30')) === '2026-12-03T10:30',
+)
+check(
+  'dhaka: formatDhaka labels the timezone and shows Dhaka time',
+  (() => {
+    const text = formatDhaka(new Date('2026-12-03T04:00:00Z'))
+    return text.includes('10:00') && text.includes('(Asia/Dhaka)')
+  })(),
+  formatDhaka(new Date('2026-12-03T04:00:00Z')),
+)
+check('dhaka: malformed input returns null', dhakaWallToDate('not-a-date') === null)
+check('dhaka: empty input returns null', dhakaWallToDate('') === null)
+
+// --- (b) Letters, reorder, points defaulting -------------------------------
+
+check('letters: A/B/Z/AA', letterForIndex(0) === 'A' && letterForIndex(1) === 'B' && letterForIndex(25) === 'Z' && letterForIndex(26) === 'AA')
+
+const fakeProblems = new Map([
+  ['p1', { id: 'p1', points: 100 }],
+  ['p2', { id: 'p2', points: 200 }],
+  ['p3', { id: 'p3', points: 300 }],
+] as unknown as Parameters<typeof normalizeContestProblems>[1])
+
+const normalized = normalizeContestProblems(
+  [
+    { problemId: 'p2', points: 250, order: 1, availableAt: null },
+    { problemId: 'p1', order: 0, availableAt: null },
+    { problemId: 'p3', order: 2, availableAt: null },
+  ],
+  fakeProblems,
+)
+check(
+  'letters: entries sorted by order and re-lettered',
+  normalized.map((e) => e.letter).join('') === 'ABC' &&
+    normalized.map((e) => e.problemId).join(',') === 'p1,p2,p3',
+  JSON.stringify(normalized.map((e) => `${e.letter}:${e.problemId}`)),
+)
+check(
+  'letters: explicit points kept, missing points default to problem points',
+  normalized[0].points === 100 && normalized[1].points === 250 && normalized[2].points === 300,
+  JSON.stringify(normalized.map((e) => e.points)),
+)
+const reordered = normalizeContestProblems(
+  [
+    { problemId: 'p1', points: 100, order: 1, availableAt: null },
+    { problemId: 'p2', points: 200, order: 0, availableAt: null },
+  ],
+  fakeProblems,
+)
+check(
+  'letters: moving a problem up reassigns letters',
+  reordered[0].problemId === 'p2' && reordered[0].letter === 'A' && reordered[1].letter === 'B',
+)
+
+// --- (c) Leaderboard -------------------------------------------------------
+
+const contestProblems = [
+  { problemId: 'p1', letter: 'A', points: 100, order: 0, availableAt: null },
+  { problemId: 'p2', letter: 'B', points: 200, order: 1, availableAt: null },
+]
+const T0 = Date.UTC(2026, 11, 3, 4, 0, 0) // contest start (10:00 Dhaka)
+const T1 = T0 + 2 * HOUR // contest end
+const participants = [
+  { userId: 'u1', displayName: 'Alice' },
+  { userId: 'u2', displayName: 'Bob' },
+  { userId: 'u3', displayName: 'Carol' },
+  { userId: 'u4', displayName: 'Dave' },
+]
+const submissions = [
+  // Alice: A at +10m, B at +20m, then A again at +30m (duplicate — ignored).
+  { userId: 'u1', problemId: 'p1', status: 'accepted', createdAtMs: T0 + 10 * 60_000 },
+  { userId: 'u1', problemId: 'p2', status: 'accepted', createdAtMs: T0 + 20 * 60_000 },
+  { userId: 'u1', problemId: 'p1', status: 'accepted', createdAtMs: T0 + 30 * 60_000 },
+  // Bob: A at +5m, B at +25m — same 300 pts as Alice, later last solve.
+  { userId: 'u2', problemId: 'p1', status: 'accepted', createdAtMs: T0 + 5 * 60_000 },
+  { userId: 'u2', problemId: 'p2', status: 'accepted', createdAtMs: T0 + 25 * 60_000 },
+  // Carol: only a wrong answer, and an Accepted AFTER the contest ended.
+  { userId: 'u3', problemId: 'p1', status: 'wrong-answer', createdAtMs: T0 + 15 * 60_000 },
+  { userId: 'u3', problemId: 'p1', status: 'accepted', createdAtMs: T1 + 5 * 60_000 },
+  // Dave: an Accepted BEFORE the contest started.
+  { userId: 'u4', problemId: 'p1', status: 'accepted', createdAtMs: T0 - 5 * 60_000 },
+]
+const board = computeLeaderboard(contestProblems, submissions, participants, T0, T1)
+check(
+  'leaderboard: duplicate Accepted counts once (Alice 300, not 400)',
+  board.find((r) => r.userId === 'u1')?.points === 300 &&
+    board.find((r) => r.userId === 'u1')?.solvedCount === 2,
+  JSON.stringify(board.find((r) => r.userId === 'u1')),
+)
+check(
+  'leaderboard: tie-break — Alice (last solve +20m) ranks above Bob (+25m)',
+  board[0].userId === 'u1' && board[1].userId === 'u2',
+  board.map((r) => `${r.displayName}:${r.points}`).join(', '),
+)
+check(
+  'leaderboard: out-of-window and non-Accepted submissions score 0',
+  board.find((r) => r.userId === 'u3')?.points === 0 &&
+    board.find((r) => r.userId === 'u4')?.points === 0,
+)
+check(
+  'leaderboard: zero-point rows sort after scorers',
+  board[2].points === 0 && board[3].points === 0,
+)
+const counts = countContestSubmissions(submissions, ['p1', 'p2'], T0, T1)
+check(
+  'leaderboard: contest submission counts (6 in-window, 5 accepted)',
+  counts.total === 6 && counts.accepted === 5,
+  JSON.stringify(counts),
+)
+
+// --- (d) Participant CSV ---------------------------------------------------
+
+const csv = buildParticipantCsv([
+  { displayName: 'Alice', email: 'alice@example.com', joinedAtMs: T0 + 60_000 },
+  { displayName: 'Bob "Bobby", Jr.', email: 'bob@example.com', joinedAtMs: null },
+])
+const csvLines = csv.split('\n')
+check('csv: header row', csvLines[0] === 'Name,Email,Joined (Asia/Dhaka)')
+check(
+  'csv: name with comma/quote is escaped',
+  csvLines[2] === '"Bob ""Bobby"", Jr.",bob@example.com,—',
+  csvLines[2],
+)
+check(
+  'csv: joined time is rendered in Asia/Dhaka',
+  csvLines[1].includes('10:01') && csvLines[1].includes('(Asia/Dhaka)'),
+  csvLines[1],
+)
+
+// --- (e) SHA-256 hashing ---------------------------------------------------
+
+const KNOWN_CODE = 'K7M2QX9P'
+const expectedDigest = createHash('sha256').update(KNOWN_CODE).digest('hex')
+const appDigest = await sha256Hex(KNOWN_CODE)
+check('hash: WebCrypto SHA-256 matches node:crypto for a known code', appDigest === expectedDigest, appDigest)
+const codeHash = await hashAccessCode(KNOWN_CODE)
+check('hash: access-code hash equals the SHA-256 of the code', codeHash === expectedDigest)
+check('hash: code verification is case-insensitive', await verifyAccessCode('k7m2qx9p', codeHash))
+check('hash: wrong code does not verify', !(await verifyAccessCode('K7M2QX9Q', codeHash)))
+check('hash: empty hash never verifies', !(await verifyAccessCode(KNOWN_CODE, '')))
+const pwHash = await hashContestPassword('Secret123')
+check(
+  'hash: password verification is case-sensitive',
+  (await verifyContestPassword('Secret123', pwHash)) &&
+    !(await verifyContestPassword('secret123', pwHash)),
+)
+check(
+  'hash: password digest matches node:crypto',
+  pwHash === createHash('sha256').update('Secret123').digest('hex'),
+)
+const code1 = generateAccessCode()
+const code2 = generateAccessCode()
+check(
+  'hash: generated codes are 8 chars from the unambiguous alphabet',
+  /^[A-HJKMNP-Z2-9]{8}$/.test(code1) && /^[A-HJKMNP-Z2-9]{8}$/.test(code2),
+  `${code1} / ${code2}`,
+)
+check('hash: two generated codes differ', code1 !== code2)
+
+// --- (f) Display status / visibility ---------------------------------------
+
+function fakeContest(overrides: Record<string, unknown>) {
+  return {
+    lifecycle: 'published',
+    status: 'upcoming',
+    startAt: fakeTimestamp(T0),
+    endAt: fakeTimestamp(T1),
+    visibility: 'public',
+    ...overrides,
+  } as unknown as Parameters<typeof computeDisplayStatus>[0]
+}
+check('status: upcoming before start', computeDisplayStatus(fakeContest({}), T0 - 1000) === 'upcoming')
+check('status: running inside the window', computeDisplayStatus(fakeContest({}), T0 + 1000) === 'running')
+check('status: ended after end', computeDisplayStatus(fakeContest({}), T1 + 1000) === 'ended')
+check(
+  'status: cancelled reads as ended even inside the window',
+  computeDisplayStatus(fakeContest({ lifecycle: 'cancelled' }), T0 + 1000) === 'ended',
+)
+check(
+  'status: stored status is ignored in favour of live times',
+  computeDisplayStatus(fakeContest({ status: 'upcoming' }), T0 + 1000) === 'running',
+)
+check(
+  'visibility: legacy document (no lifecycle) counts as published',
+  getLifecycle({} as never) === 'published',
+)
+check(
+  'visibility: published + public is publicly visible',
+  isPubliclyVisible(fakeContest({}) as never),
+)
+check(
+  'visibility: draft is not publicly visible',
+  !isPubliclyVisible(fakeContest({ lifecycle: 'draft' }) as never),
+)
+check(
+  'visibility: published + private is not publicly visible',
+  !isPubliclyVisible(fakeContest({ visibility: 'private' }) as never),
+)
+check(
+  'invite: plain link without a code',
+  contestInviteUrl('https://codepath-seven-tau.vercel.app', 'abc123') ===
+    'https://codepath-seven-tau.vercel.app/contests/abc123',
+)
+check(
+  'invite: link carries the code as a query param',
+  contestInviteUrl('https://codepath-seven-tau.vercel.app', 'abc123', 'K7M2QX9P') ===
+    'https://codepath-seven-tau.vercel.app/contests/abc123?code=K7M2QX9P',
+)
+
+// --- Summary ---------------------------------------------------------------
+console.log(`\n${passed} passed, ${failed} failed`)
+if (failed > 0) {
+  console.log(`Failures: ${failures.join(', ')}`)
+  process.exit(1)
+}
+process.exit(0)

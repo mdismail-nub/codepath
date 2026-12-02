@@ -6,6 +6,25 @@ export type Difficulty = 'Easy' | 'Medium' | 'Hard'
 
 export type ContestStatus = 'upcoming' | 'running' | 'ended'
 
+/** Admin-controlled lifecycle of a contest. A missing value on old
+ *  documents means 'published' (see getLifecycle in src/lib/contests.ts). */
+export type ContestLifecycle = 'draft' | 'published' | 'cancelled'
+
+export type ContestVisibility = 'public' | 'private'
+
+/** One problem inside a contest, with contest-specific settings. */
+export interface ContestProblemEntry {
+  problemId: string
+  /** Auto-assigned letter (A, B, C, …) from the entry's order. */
+  letter: string
+  /** Points awarded for an Accepted submission in this contest. */
+  points: number
+  /** Zero-based position in the contest problem list. */
+  order: number
+  /** Optional unlock time (Asia/Dhaka) — the problem is locked before this. */
+  availableAt: Timestamp | null
+}
+
 /**
  * Submission verdicts. The judge function (api/judge/run.ts) writes these;
  * 'accepted' is the value dashboard stats and solved status check for.
@@ -80,14 +99,33 @@ export interface Contest {
   id: string
   title: string
   description: string
+  /** Stored status (kept for backward compatibility). The UI computes the
+   *  live display status from lifecycle + startAt/endAt instead. */
   status: ContestStatus
   startAt: Timestamp | null
   endAt: Timestamp | null
   durationMinutes: number
   participantCount: number
+  /** Legacy flat list of problem ids — kept in sync with contestProblems. */
   problemIds: string[]
   isDemo: boolean
   createdAt: Timestamp | null
+  /** 'draft' contests are admin-only; 'published' are visible per
+   *  visibility; 'cancelled' contests are admin-only. Missing on old
+   *  documents means 'published'. */
+  lifecycle: ContestLifecycle
+  visibility: ContestVisibility
+  /** Last time a participant may join (Asia/Dhaka). Null = no deadline. */
+  registrationDeadline: Timestamp | null
+  /** Optional banner image URL (external link only — no Storage upload). */
+  bannerUrl?: string
+  /** SHA-256 hash of the optional private-contest access code. The
+   *  plaintext code is never stored. Null when no code is set. */
+  accessCodeHash?: string | null
+  /** SHA-256 hash of the optional contest password. Never stored plaintext. */
+  passwordHash?: string | null
+  /** Problems with contest-specific letter/points/order/availability. */
+  contestProblems: ContestProblemEntry[]
 }
 
 export interface Submission {
@@ -122,5 +160,21 @@ export interface ContestParticipant {
   contestId: string
   userId: string
   displayName: string
+  /** Stored at join time so admin exports have emails without a profile
+   *  lookup. Old documents may not have it — fall back to users/{uid}. */
+  email?: string
   joinedAt: Timestamp | null
+}
+
+/** One row of a contest leaderboard. */
+export interface LeaderboardRow {
+  userId: string
+  displayName: string
+  /** Sum of contest points for each distinct solved problem. */
+  points: number
+  solvedCount: number
+  /** Epoch ms of the last counted Accepted submission (the latest of the
+   *  earliest Accepted per solved problem). Tie-break: earlier wins.
+   *  Null when the participant has solved nothing. */
+  lastAcceptedAt: number | null
 }

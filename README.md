@@ -14,6 +14,8 @@ Judge0 behind a Vercel serverless function.
 - Participant dashboard with live stats from Firestore (solved, submissions, acceptance rate)
 - Problem library with search, difficulty, and topic filters
 - Contest listing and detail pages with a working join button
+- Complete contest management: multi-step creation wizard (details, schedule in Asia/Dhaka, problems, access), problem assignment with letters/points/order/unlock times, draft/publish/cancel/start/end controls with confirmations, per-contest admin dashboard with live leaderboard and submissions monitor, participant management (search, details, remove, CSV export), and invitation links with optional access codes (hash-only storage)
+- Private contests: hidden from the public list, locked behind an access code or password until unlocked; registration deadlines and duplicate-join prevention
 - Problem detail pages with full statement, sample test cases, limits, and a Monaco code editor with Run (samples) and Submit (hidden suite) — real verdicts from the judge
 - Real online judge: C++17, Python 3, Java 17, executed sandboxed by Judge0 via a Vercel serverless function; verdicts Accepted / Wrong Answer / Time Limit Exceeded / Memory Limit Exceeded / Compilation Error / Runtime Error
 - Submission history page (`/submissions`) with verdict/problem filters and read-only source viewing
@@ -77,6 +79,8 @@ The rules enforce:
 - Users can update their own profile but never change their own role.
 - Only admins can create/update/delete problems and contests.
 - Problems are publicly readable only when `status == "published"`; drafts and unpublished problems are admin-only.
+- Contests: drafts and cancelled contests are admin-only; published public contests are readable by anyone; published private contests are readable by signed-in users (invitation-link holders) and admins. The public list query filters on `lifecycle == "published"` and `visibility == "public"`, matching the rule. Documents written before Prompt 4 have no lifecycle/visibility fields and stay readable by anyone until the seed backfills them.
+- Contest participants can only join as themselves (`userId == auth.uid`), with the documented fields (contestId, displayName, email, joinedAt); only the owner or an admin can remove a registration.
 - Hidden test cases live in `problems/{id}/hiddenTestCases` and are readable/writable by admins only.
 - Submissions can only be created by their owner, and only in the `pending` state.
 
@@ -86,6 +90,23 @@ The rules enforce:
 - **Detail page** (`/problems/:id`): full statement (description, input/output format, constraints), sample test cases with explanations, time/memory limits, points, and solved/attempted state. Drafts show a "not available" state to participants; admins get a preview banner with an Edit link.
 - **Admin** (`/admin` → Problems tab, or `/admin/problems`): create/edit problems with validation, auto-suggested unique problem IDs (`CP-1001`…), tag chips, sample test cases, hidden test cases (paste or upload `.in`/`.out` files), publish/unpublish, and delete with a confirmation dialog.
 - **Hidden-test-case boundary**: hidden cases are stored only in the admin-only `hiddenTestCases` subcollection — never on the problem document, never in a library query, and never fetched by the frontend for non-admins. The judging API likewise never returns hidden cases to participants; it only uses them server-side to judge.
+
+### Contest management
+
+- **Creation wizard** (`/admin` → Create contest, `src/components/ContestWizard.tsx`): four steps — Details (name, description, optional banner image URL), Schedule (start/end/duration, optional registration deadline), Problems (see below), Access (visibility Public/Private, optional contest password, optional access code for private contests, registration settings). Duration and end time stay in sync: changing the start or the duration recomputes the end; changing the end recomputes the duration. Validation: end after start, deadline before start, duration ≥ 15 minutes. All times are entered and interpreted as **Asia/Dhaka** wall time (`src/lib/time.ts`) — never as the browser's local timezone — and displayed with an explicit "(Asia/Dhaka)" label. The banner is a URL field only; this project has no Firebase Storage configured, so there is no upload.
+- **Problems in a contest** (`src/components/ContestProblemPicker.tsx`): search the problem library and add published (or draft) problems, or create a new one via the existing `ProblemForm` in a modal. Each problem gets an auto-assigned letter (A, B, C…), editable contest points (defaulting to the problem's points), move up/down ordering, and an optional unlock time (`availableAt`) for contest-specific availability. Stored as `contestProblems` on the contest document; the legacy `problemIds` array is kept in sync. On the participant contest page, problems show their letter and points and stay locked until the contest starts and until their unlock time.
+- **Lifecycle & controls** (per-contest admin dashboard, `/admin/contests/:id`): draft → publish, save as draft, edit, cancel, start now (moves start to now), end now (moves end to now), delete (removes the contest and its registrations). Every change to a running contest and every destructive action asks for confirmation through `ConfirmModal`; editing a running contest shows an explicit warning and a confirmation. Drafts are visible only to admins — never in the public list.
+- **Contest dashboard** (`src/pages/AdminContestPage.tsx`): live status (computed from lifecycle + times), start/end in Asia/Dhaka, registered participant count, submission count and accepted count inside the contest window, and a live leaderboard fed by `onSnapshot` listeners on participants and submissions.
+- **Leaderboard rule** (used by the admin dashboard and the participant contest page): points = sum of the contest points for each distinct problem the participant has Accepted (only the first Accepted per problem counts, and only submissions inside the contest window count). Ties break by the earliest time of the last counted Accepted submission — whoever finished their last solved problem first ranks higher.
+- **Participant management** (admin contest dashboard): registered participants with search by name/email, per-participant details (profile, role, account age), removal with confirmation, and CSV download (name, email, joined time in Asia/Dhaka). Joining stores the participant's email on the registration document so exports work without a profile lookup (older documents fall back to the profile).
+- **Invitations**: every contest has a unique URL `/contests/{id}` and a copy-invitation-link button (clipboard with a fallback). Private contests can have an 8-character access code; the invitation link can carry it as `?code=XXXX` so opening the link pre-fills it. Participants opening a shared link log in or register and then join.
+- **Access codes & passwords**: only the **SHA-256 hash** is ever stored in Firestore (`accessCodeHash`, `passwordHash`). The plaintext code is shown to the admin exactly once, at creation or regeneration, and never written anywhere. Codes are case-insensitive; passwords are case-sensitive. A lost code can only be replaced by generating a new one.
+- **Participant contest page** (`/contests/:id`): banner, countdown to start/end, details in Asia/Dhaka, problems with letters/points/unlock states, join with correct states (log in to join, registered, registration closed after the deadline, contest ended), and standings. Duplicate joins are prevented (participant documents use the deterministic id `{contestId}_{userId}`).
+
+### Contest management — honest limitations
+
+- **The private-contest gate is enforced in the app UI, not on the server.** The access code / password is verified client-side by comparing SHA-256 hashes. A determined user with direct Firestore access could write a `contestParticipants` document for themselves, because the Firestore rule can only check `userId == auth.uid`, not the code. The code/password still keeps casual visitors out and the plaintext is never stored, but this is not server-side enforcement — do not present it as such. (Enforcing it server-side would need a Cloud Function or a custom claim; neither exists in this project yet.)
+- **Participants do not see the full live leaderboard.** Submissions are readable only by their owner or an admin (an existing protection, deliberately untouched), so the participant contest page cannot read other participants' submissions. It shows the participant list plus the viewer's own points, with a note explaining why. Admins see the full live leaderboard on the contest page and on the admin contest dashboard.
 
 ### Judge engine
 
@@ -143,6 +164,7 @@ Self-registration always creates participants. To make an admin:
 | `npm run seed` | Seed demo problems and contests into Firestore |
 | `npm run verify-auth` | Live auth check: register/login/logout + role check with a throwaway test user (deleted afterwards) |
 | `npm run verify-problems` | Live problem-management check as admin + throwaway participant: create/publish/edit/unpublish/delete, hidden-case isolation (deleted afterwards) |
+| `npm run verify-contests` | Offline contest-management check: Dhaka time conversion, problem letters/order/points, leaderboard + tie-break, participant CSV, SHA-256 code/password hashing, display status / visibility. Makes NO Google calls (no tokeninfo, no sign-in, no Firestore). |
 | `npm run verify-dashboard` | Live dashboard/landing query check as admin + throwaway participant (deleted afterwards) |
 | `npm run verify-judge` | Judge check, local mode (default): live Judge0 execution on the public `ce.judge0.com` instance across correct / wrong-answer / compile-error / infinite-loop / runtime-error scenarios in Python 3, C++17 and Java 17, plus an MLE probe, the offline JWT verifier unit test, and a submit-payload leak assertion. Makes NO Google calls (no tokeninfo, no sign-in, no Firestore). With a base URL argument (`npm run verify-judge -- https://codepath-seven-tau.vercel.app`) it runs the full authenticated end-to-end production check instead — that mode signs in with Google services and is NOT run in the local environment. |
 
@@ -157,6 +179,8 @@ src/
     firebase.ts       Firebase init (env vars only) + config check
     types.ts          Shared Firestore document types
     queries.ts        Firestore read helpers (all stats come from here)
+    time.ts           Asia/Dhaka wall-time conversion + formatting
+    contests.ts       Pure contest logic: letters, leaderboard, CSV, SHA-256 codes/passwords
     languages.ts      Judge languages: Judge0 id, Monaco id, starter code
     judge.ts          Judge API client + verdict labels
   contexts/
@@ -176,6 +200,9 @@ src/
     ProtectedRoute.tsx RequireAuth / RequireAdmin route guards
     ProblemForm.tsx   Admin create/edit form: validation, tags, sample + hidden test cases, file upload
     ConfirmModal.tsx  Styled confirmation dialog for destructive actions
+    ContestWizard.tsx Contest creation/edit wizard: details, schedule, problems, access
+    ContestProblemPicker.tsx Contest problem selection: letters, points, order, unlock times
+    LeaderboardTable.tsx Shared contest standings table
   pages/
     LandingPage.tsx   Hero, stats, upcoming contests, featured problems
     LoginPage.tsx     Real Firebase sign-in with error handling
@@ -183,12 +210,13 @@ src/
     DashboardPage.tsx Participant dashboard (live Firestore stats)
     ProblemsPage.tsx  Search/filter problem library
     ProblemDetailPage.tsx Problem view (full statement, samples, limits) + Monaco editor + Run/Submit
-    ContestsPage.tsx  Contest listing with status filter
-    ContestDetailPage.tsx Contest view + join + standings placeholder
+    ContestsPage.tsx  Contest listing (published + public only) with status filter
+    ContestDetailPage.tsx Contest view + private lock + join + problems + live standings
     ProfilePage.tsx   Edit profile + submission history
     SubmissionsPage.tsx Submission history: verdict/problem filters + read-only source view
-    AdminDashboard.tsx Live counts, activity, create contest
+    AdminDashboard.tsx Live counts, activity, contest list, create-contest wizard
     AdminProblemsPage.tsx Admin problem list: edit, publish/unpublish, delete
+    AdminContestPage.tsx Per-contest admin dashboard: live stats, leaderboard, controls, participants
     NotFoundPage.tsx
 api/
   judge/run.ts        Self-contained Vercel serverless judge (Judge0): offline
@@ -201,14 +229,17 @@ scripts/
   verify-dashboard.mjs Live dashboard/landing verification (admin + throwaway participant)
   verify-judge.mjs    Judge verification: local mode (no Google calls) or production mode with a base URL argument
   verify-judge-local.ts  Local judge checks: live Judge0 scenarios (5 × 3 languages + MLE probe), offline JWT verifier unit test, submit-payload leak assertion
+  verify-contests.mjs  Contest-management verification (local only, no Google calls)
+  verify-contests-local.ts  Offline contest checks: Dhaka conversion, letters, leaderboard, CSV, SHA-256 hashing
   serve-judge.mjs     Local harness: runs api/judge/run.ts on localhost (no authenticated tests — it cannot sign in as the service user)
 firestore.rules       Role-based Firestore security rules
 ```
 
 ## What is intentionally not built yet
 
-- Live contest scoring and real-time standings
 - Editorial content
 - Email verification and password reset flows
+- Approval-based contest registration (registration is open until the deadline; the wizard says so)
+- Full live standings for participants (see the limitation below)
 
 See `VERIFICATION.md` for what was checked in this phase.

@@ -4,6 +4,7 @@ import { RequireAdmin, RequireAuth } from './components/ProtectedRoute'
 import { AuthProvider } from './contexts/AuthContext'
 import { ThemeProvider } from './contexts/ThemeContext'
 import { AdminDashboard } from './pages/AdminDashboard'
+import { AdminContestPage } from './pages/AdminContestPage'
 import { AdminProblemsPage } from './pages/AdminProblemsPage'
 import { ContestDetailPage } from './pages/ContestDetailPage'
 import { ContestsPage } from './pages/ContestsPage'
@@ -60,6 +61,14 @@ export default function App() {
                 element={
                   <RequireAdmin>
                     <AdminDashboard />
+                  </RequireAdmin>
+                }
+              />
+              <Route
+                path="/admin/contests/:id"
+                element={
+                  <RequireAdmin>
+                    <AdminContestPage />
                   </RequireAdmin>
                 }
               />

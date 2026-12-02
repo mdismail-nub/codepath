@@ -317,3 +317,167 @@ set on the project. It covers, as the admin caller:
 6. UI click-through on the deployed site: Monaco editor on a problem page,
    Run samples, Submit, and the /submissions history page in a real
    browser.
+
+---
+
+# Prompt 4 — Contest Management System (2026-12-02)
+
+## What was built
+
+- **Data model** (`src/lib/types.ts`): `Contest` now carries `lifecycle`
+  (`draft` | `published` | `cancelled`), `visibility` (`public` |
+  `private`), `registrationDeadline`, `bannerUrl` (URL only), `accessCodeHash`
+  / `passwordHash` (SHA-256 only, never plaintext), and `contestProblems`
+  (`{problemId, letter, points, order, availableAt}`); the legacy
+  `problemIds` array is kept in sync. `ContestParticipant` gains `email`
+  (stored at join time for CSV export). Old documents without the new
+  fields are treated as published/public by the mapping code.
+- **Asia/Dhaka times** (`src/lib/time.ts`): `dhakaWallToDate` converts a
+  `datetime-local` wall-time string to a Date as Asia/Dhaka wall time
+  (via `Intl.DateTimeFormat` with `timeZone: 'Asia/Dhaka'`), `formatDhaka`
+  renders Timestamps with an explicit "(Asia/Dhaka)" label, and
+  `toDatetimeLocalDhaka` formats a Timestamp back for edit forms. No
+  contest time ever goes through `new Date(value)` alone.
+- **Pure contest logic** (`src/lib/contests.ts`): letter assignment
+  (A…Z, AA…), order/points normalisation, live display status from
+  lifecycle + times (the stored `status` field is no longer trusted),
+  the leaderboard computation (distinct-problem points, first Accepted
+  only, in-window only; tie-break by earliest last counted Accepted),
+  contest submission counting, participant CSV building, access-code
+  generation (8 chars, unambiguous alphabet), SHA-256 hashing/verification
+  (WebCrypto; codes case-insensitive, passwords case-sensitive),
+  invitation-link building (`?code=` param), and a clipboard helper with
+  a fallback.
+- **Creation wizard** (`src/components/ContestWizard.tsx`): four steps —
+  Details, Schedule, Problems, Access. Duration/end stay in sync;
+  validation enforces end > start, deadline < start, duration ≥ 15 min.
+  Save as draft / Publish on create; Save changes on edit (keeping the
+  lifecycle). Editing a running contest shows a warning and requires a
+  `ConfirmModal` confirmation. The generated access code is returned to
+  the caller and shown exactly once — never persisted.
+- **Problem picker** (`src/components/ContestProblemPicker.tsx`):
+  searchable add/remove, move up/down, per-problem points, optional
+  unlock time, auto letters; "Create new problem" reuses `ProblemForm`
+  in a modal.
+- **Admin contest dashboard** (`src/pages/AdminContestPage.tsx`,
+  `/admin/contests/:id`): live status/times, participant/submission/
+  accepted counts, live leaderboard + submissions monitor via
+  `onSnapshot`, controls (publish, save as draft, start now, end now,
+  cancel, delete, edit, regenerate access code) — destructive and
+  mid-contest actions behind `ConfirmModal` — invitation link copy, and
+  participant management (search, profile details, remove with
+  confirmation, CSV download).
+- **Admin dashboard** (`src/pages/AdminDashboard.tsx`): new Contests tab
+  listing every contest with lifecycle/status badges and Manage links;
+  the old basic create form is replaced by the wizard, whose success
+  panel shows the invitation link and the access code once.
+- **Participant contest page** (`src/pages/ContestDetailPage.tsx`,
+  rewritten): banner, countdown, Dhaka times, problems with letters/
+  points/unlock states, private lock screen (access code or password,
+  `?code=` pre-fill, remembered unlock per session, admins bypass),
+  join guards (registration deadline, ended, duplicate via the
+  deterministic participant id `{contestId}_{userId}`), copy invitation
+  link, and standings (full leaderboard for admins; participant list +
+  own points for participants — see the limitation below).
+- **Public list** (`src/pages/ContestsPage.tsx`, `LandingPage`,
+  `DashboardPage`): `fetchPublicContests()` filters on
+  `lifecycle == 'published'` and `visibility == 'public'` (two equality
+  filters, no composite index; client-side sort by start time), so
+  drafts and private contests never appear. Status filters and cards use
+  the computed display status and Dhaka times.
+- **Firestore rules** (`firestore.rules`, NOT yet published): drafts and
+  cancelled contests admin-only; published public contests readable by
+  anyone; published private contests readable by signed-in users and
+  admins; pre-Prompt-4 documents without lifecycle/visibility stay
+  readable by anyone (their old behaviour). Participant creation now
+  requires the documented fields (contestId, displayName, email,
+  joinedAt as a timestamp) plus `userId == auth.uid`. Problems, hidden
+  test cases, and submissions rules are untouched.
+- **Seed** (`scripts/seed.mjs`): demo contests now carry lifecycle/
+  visibility/contestProblems; Weekly #12 has CP-1001 (A) + CP-1002 (B),
+  Beginner Sprint has CP-1001 (A) + CP-1003 (B) + CP-1004 (C).
+
+## Checks run (local, zero Google calls)
+
+| Check | Command | Result |
+| --- | --- | --- |
+| TypeScript typecheck | `npm run typecheck` | ✅ Pass (0 errors) |
+| Production build | `npm run build` | ✅ Pass |
+| Preview smoke test | `vite preview` + `curl` | ✅ 200 on `/`, `/contests`, `/admin`, `/admin/contests/abc`, `/problems` |
+| Offline contest checks | `npm run verify-contests` | ✅ **40/40 passed** — Dhaka conversion (10:00 wall → 04:00 UTC, exactly 6h off the naive interpretation, same +06:00 offset in Jan and Jul, round-trip, labelled formatting, malformed input → null); letters (A/B/Z/AA, sort + re-letter, points defaulting, reorder); leaderboard (duplicate Accepted counts once, tie-break, out-of-window and non-Accepted score 0, submission counts 6 in-window / 5 accepted); CSV (header, comma/quote escaping, Dhaka joined time); SHA-256 (WebCrypto digest matches node:crypto for a known code, case-insensitive code verify, wrong code rejected, case-sensitive password verify, generated-code format); display status (upcoming/running/ended/cancelled/legacy) and visibility; invitation links with/without `?code=` |
+
+Verified by code inspection (stated, not executed live): the public
+`/contests` query filters out drafts and private contests
+(`fetchPublicContests`); the join flow blocks after the registration
+deadline and blocks duplicates (deterministic participant id + pre-join
+existence check); the wizard validates end > start and deadline < start.
+
+## Firestore rules — NOT yet published (action needed)
+
+Same situation as previous phases: publishing is not possible from this
+environment. Publish `firestore.rules` from the Firebase console
+(Firestore → Rules → paste and Publish) or with the Firebase CLI:
+
+```bash
+cd ~/workspace/codepath
+firebase deploy --only firestore:rules --project codepath-3c65b
+```
+
+**Then re-run the seed** (`npm run seed`) in the same session: the demo
+contests need the new `lifecycle`/`visibility`/`contestProblems` fields
+backfilled, otherwise the public list query (which filters on those
+fields) will not show them. Direct links to the demo contests keep
+working in the meantime (the rule treats documents without the fields
+as public, their old behaviour), but the list itself needs the backfill.
+
+Until the rules are published, the live project still runs the Prompt-3
+rules: drafts/private contests would be publicly readable and the
+participant-create field validation would not apply, so the new
+visibility behaviour must be verified after publishing.
+
+## What is still not verified (pending rules publish + deploy + browser)
+
+1. Publish the rules and re-run the seed (see above).
+2. Browser walk-through of the complete workflow: create a contest in
+   the wizard (all four steps), add problems (letters/points/order),
+   publish it, copy the invitation link, join as a participant (correct
+   states: log in to join, registered, registration closed, ended),
+   manage it as an admin (dashboard stats, live leaderboard, start/end
+   now, cancel, participant search/remove/CSV, regenerate access code).
+3. Private-contest flow in the browser: private contest hidden from the
+   public list, locked state on direct link, `?code=` pre-fill, wrong
+   code rejected, correct code/password unlocks, join works after unlock.
+4. Registration-deadline and duplicate-join guards in the browser.
+5. Live `onSnapshot` updates on the admin dashboard (join from another
+   session and watch the counts/leaderboard move).
+6. The public-list query proof: confirm signed-out visitors can load
+   `/contests` after the rules publish (the rule's `get()`-free
+   equality branches must be provable from the query filters).
+
+## Known limitations of this phase (by design)
+
+- **The private-contest gate is enforced in the app UI, not on the
+  server.** The access code / password is verified client-side by
+  comparing SHA-256 hashes. A determined user with direct Firestore
+  access could write a `contestParticipants` document for themselves,
+  because the Firestore rule can only check `userId == auth.uid`, not
+  the code. The code/password keeps casual visitors out and the
+  plaintext is never stored, but this is not server-side enforcement.
+  Enforcing it server-side would need a Cloud Function or a custom
+  claim; neither exists in this project yet.
+- **Participants do not see the full live leaderboard.** Submissions
+  are readable only by their owner or an admin (an existing protection,
+  deliberately untouched), so the participant contest page cannot read
+  other participants' submissions. It shows the participant list plus
+  the viewer's own points, with a note explaining why. Admins see the
+  full live leaderboard on the contest page and on the admin contest
+  dashboard. A follow-up could tag submissions with their contest and
+  allow co-participants to read contest-tagged submissions — but that
+  would also expose other participants' source code during the contest,
+  so it needs a deliberate decision, not a quiet change.
+- Registration is open until the deadline (or the contest end);
+  approval-based registration is not implemented — the wizard says so.
+- The banner is an image URL only; there is no upload (no Firebase
+  Storage is configured in this project).
+- 11 stale Pending submissions from the Prompt-3 live tests remain in
+  Firestore (unrelated to this phase).

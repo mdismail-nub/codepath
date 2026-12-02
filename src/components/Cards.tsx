@@ -1,4 +1,6 @@
 import { Link } from 'react-router-dom'
+import { computeDisplayStatus, getLifecycle } from '../lib/contests'
+import { formatDhaka } from '../lib/time'
 import type { Contest, Problem } from '../lib/types'
 import { Badge, DemoBadge } from './Badge'
 
@@ -61,7 +63,11 @@ export function formatDate(timestamp: { toDate: () => Date } | null): string {
   })
 }
 
+/** Contest times are shown in Asia/Dhaka, computed live from the contest
+ *  lifecycle and times (not the stored status, which goes stale). */
 export function ContestCard({ contest }: { contest: Contest }) {
+  const displayStatus = computeDisplayStatus(contest)
+  const lifecycle = getLifecycle(contest)
   return (
     <Link
       to={`/contests/${contest.id}`}
@@ -71,25 +77,33 @@ export function ContestCard({ contest }: { contest: Contest }) {
         <h3 className="text-base font-semibold text-zinc-900 group-hover:underline dark:text-white">
           {contest.title}
         </h3>
-        <Badge tone={statusTone[contest.status]}>
-          {contest.status === 'running'
-            ? 'Live now'
-            : contest.status === 'upcoming'
-              ? 'Upcoming'
-              : 'Ended'}
-        </Badge>
+        <span className="flex shrink-0 gap-1.5">
+          <Badge tone={statusTone[displayStatus]}>
+            {displayStatus === 'running'
+              ? 'Live now'
+              : displayStatus === 'upcoming'
+                ? 'Upcoming'
+                : 'Ended'}
+          </Badge>
+          {contest.visibility === 'private' && <Badge tone="blue">Private</Badge>}
+        </span>
       </div>
       <p className="mt-2 line-clamp-2 text-sm text-zinc-500 dark:text-zinc-400">
         {contest.description}
       </p>
       <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-zinc-500 dark:text-zinc-400">
-        <span>{formatDate(contest.startAt)}</span>
+        <span>{formatDhaka(contest.startAt)}</span>
         <span>{contest.durationMinutes} min</span>
         <span>{contest.participantCount} participants</span>
       </div>
       {contest.isDemo && (
         <div className="mt-3">
           <DemoBadge />
+        </div>
+      )}
+      {lifecycle === 'cancelled' && (
+        <div className="mt-3">
+          <Badge tone="red">Cancelled</Badge>
         </div>
       )}
     </Link>

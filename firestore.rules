@@ -68,17 +68,39 @@ service cloud.firestore {
     }
 
     // --- Contests ----------------------------------------------------------
+    // Lifecycle: 'draft' contests are admin-only; 'published' public
+    // contests are readable by anyone; 'published' private contests are
+    // readable by signed-in users (invitation-link holders) and admins;
+    // 'cancelled' contests are admin-only. Documents written before
+    // Prompt 4 have no lifecycle/visibility fields — they stay readable
+    // by anyone (their old behaviour) until the seed backfills the
+    // fields. The public list query filters on
+    // lifecycle == 'published' AND visibility == 'public', which matches
+    // this rule, so it is permitted for signed-out visitors.
     match /contests/{contestId} {
-      allow read: if true;
+      allow read: if isAdmin()
+        || (resource.data.lifecycle == 'published'
+            && resource.data.visibility == 'public')
+        || (isSignedIn()
+            && resource.data.lifecycle == 'published'
+            && resource.data.visibility == 'private')
+        || (!('lifecycle' in resource.data) && !('visibility' in resource.data));
       allow create, update, delete: if isAdmin();
     }
 
     // --- Contest participation --------------------------------------------
     match /contestParticipants/{docId} {
       allow read: if isSignedIn();
-      // A participant joins a contest for themselves only.
+      // A participant joins a contest for themselves only, with the
+      // documented fields. The app uses the deterministic document id
+      // `{contestId}_{userId}`, so a duplicate join overwrites the same
+      // document instead of creating a second registration.
       allow create: if isSignedIn()
-        && request.resource.data.userId == request.auth.uid;
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.contestId is string
+        && request.resource.data.displayName is string
+        && request.resource.data.email is string
+        && request.resource.data.joinedAt is timestamp;
       allow delete: if isOwner(resource.data.userId) || isAdmin();
       allow update: if isAdmin();
     }
