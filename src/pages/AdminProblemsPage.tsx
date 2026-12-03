@@ -1,4 +1,4 @@
-import { collection, deleteDoc, doc, getDocs, updateDoc } from 'firebase/firestore'
+import { collection, deleteDoc, doc, getDocs, serverTimestamp, updateDoc } from 'firebase/firestore'
 import { useCallback, useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { Badge, DemoBadge } from '../components/Badge'
@@ -51,19 +51,7 @@ export function AdminProblemsPage() {
     refresh()
   }, [refresh])
 
-  // Deep-link from a problem's admin preview banner: /admin/problems?edit=<id>
-  useEffect(() => {
-    const editId = searchParams.get('edit')
-    if (!editId || problems.length === 0) return
-    const target = problems.find((p) => p.id === editId)
-    if (target) {
-      openEditor(target)
-      setSearchParams({}, { replace: true })
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [problems, searchParams])
-
-  const openEditor = async (problem: Problem) => {
+  const openEditor = useCallback(async (problem: Problem) => {
     setEditing(problem)
     setCreating(false)
     setLoadingHidden(true)
@@ -74,7 +62,18 @@ export function AdminProblemsPage() {
     } finally {
       setLoadingHidden(false)
     }
-  }
+  }, [])
+
+  // Deep-link from a problem's admin preview banner: /admin/problems?edit=<id>
+  useEffect(() => {
+    const editId = searchParams.get('edit')
+    if (!editId || problems.length === 0) return
+    const target = problems.find((p) => p.id === editId)
+    if (target) {
+      void openEditor(target)
+      setSearchParams({}, { replace: true })
+    }
+  }, [problems, searchParams, openEditor, setSearchParams])
 
   const closeEditor = () => {
     setEditing(null)
@@ -90,7 +89,7 @@ export function AdminProblemsPage() {
 
   const setStatus = async (problem: Problem, status: ProblemStatus) => {
     try {
-      await updateDoc(doc(db, 'problems', problem.id), { status })
+      await updateDoc(doc(db, 'problems', problem.id), { status, updatedAt: serverTimestamp() })
       setMessage(`Problem ${problem.problemCode} is now ${status}.`)
       refresh()
     } catch {

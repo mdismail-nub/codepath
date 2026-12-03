@@ -1,0 +1,469 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Registered CodePath user account profile and role assignment.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 320,
+          "description": "User email address (PII, restricted to owner and admin)."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Public display name shown in standings and profile."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["participant", "admin"],
+          "description": "Authorization role."
+        },
+        "bio": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Optional user bio."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Account creation server timestamp."
+        },
+        "isDemo": {
+          "type": "boolean",
+          "description": "Marks demonstration seed accounts."
+        }
+      },
+      "required": ["email", "displayName", "role", "createdAt"]
+    },
+    "Problem": {
+      "title": "Problem",
+      "description": "Programming problem statement, limits, and public sample test cases.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "pattern": "^[a-z0-9-]+$"
+        },
+        "problemCode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "difficulty": {
+          "type": "string",
+          "enum": ["Easy", "Medium", "Hard"]
+        },
+        "tags": {
+          "type": "array",
+          "description": "Topic tags (bounded list of strings)."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 50000
+        },
+        "inputFormat": {
+          "type": "string",
+          "maxLength": 10000
+        },
+        "outputFormat": {
+          "type": "string",
+          "maxLength": 10000
+        },
+        "constraints": {
+          "type": "string",
+          "maxLength": 10000
+        },
+        "sampleTestCases": {
+          "type": "array",
+          "description": "Public sample test cases."
+        },
+        "sampleTestCaseCount": {
+          "type": "number"
+        },
+        "hiddenTestCaseCount": {
+          "type": "number"
+        },
+        "timeLimitMs": {
+          "type": "number"
+        },
+        "memoryLimitMb": {
+          "type": "number"
+        },
+        "points": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["draft", "published", "unpublished"]
+        },
+        "acceptanceRate": {
+          "type": "number"
+        },
+        "totalSubmissions": {
+          "type": "number"
+        },
+        "isDemo": {
+          "type": "boolean"
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "title",
+        "slug",
+        "problemCode",
+        "difficulty",
+        "tags",
+        "description",
+        "inputFormat",
+        "outputFormat",
+        "constraints",
+        "sampleTestCases",
+        "sampleTestCaseCount",
+        "hiddenTestCaseCount",
+        "timeLimitMs",
+        "memoryLimitMb",
+        "points",
+        "status",
+        "acceptanceRate",
+        "totalSubmissions",
+        "updatedAt"
+      ]
+    },
+    "HiddenTestCase": {
+      "title": "HiddenTestCase",
+      "description": "Admin-only hidden test case used exclusively by the server-side judge.",
+      "type": "object",
+      "properties": {
+        "input": {
+          "type": "string",
+          "maxLength": 500000
+        },
+        "output": {
+          "type": "string",
+          "maxLength": 500000
+        }
+      },
+      "required": ["input", "output"]
+    },
+    "Contest": {
+      "title": "Contest",
+      "description": "Timed programming contest schedule, visibility, lifecycle, and problem set.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 10000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["upcoming", "running", "ended"]
+        },
+        "startAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "endAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "durationMinutes": {
+          "type": "number"
+        },
+        "problemIds": {
+          "type": "array"
+        },
+        "contestProblems": {
+          "type": "array"
+        },
+        "lifecycle": {
+          "type": "string",
+          "enum": ["draft", "published", "cancelled"]
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public", "private"]
+        },
+        "registrationDeadline": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "bannerUrl": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^https?://.+"
+        },
+        "accessCodeHash": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "passwordHash": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "scoring": {
+          "type": "object"
+        },
+        "rules": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "isDemo": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "title",
+        "description",
+        "status",
+        "startAt",
+        "endAt",
+        "durationMinutes",
+        "problemIds",
+        "contestProblems",
+        "lifecycle",
+        "visibility"
+      ]
+    },
+    "ContestParticipant": {
+      "title": "ContestParticipant",
+      "description": "Registration linking a user to a contest using deterministic ID {contestId}_{userId}.",
+      "type": "object",
+      "properties": {
+        "contestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["contestId", "userId", "displayName", "joinedAt"]
+    },
+    "ContestStandings": {
+      "title": "ContestStandings",
+      "description": "Server-computed live standings snapshot for a contest.",
+      "type": "object",
+      "properties": {
+        "contestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "scoringType": {
+          "type": "string",
+          "enum": ["icpc", "points"]
+        },
+        "updatedAtMs": {
+          "type": "number"
+        },
+        "rows": {
+          "type": "array"
+        }
+      },
+      "required": ["contestId", "scoringType", "updatedAtMs", "rows"]
+    },
+    "Submission": {
+      "title": "Submission",
+      "description": "User code submission and judge-written verdict.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "problemId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "problemTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "problemCode": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "language": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "languageKey": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "judging",
+            "accepted",
+            "wrong-answer",
+            "time-limit-exceeded",
+            "memory-limit-exceeded",
+            "compilation-error",
+            "runtime-error",
+            "internal-error"
+          ]
+        },
+        "verdict": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "contestId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "timeMs": {
+          "type": "number"
+        },
+        "memoryKb": {
+          "type": "number"
+        },
+        "passedCases": {
+          "type": "number"
+        },
+        "totalCases": {
+          "type": "number"
+        },
+        "score": {
+          "type": "number"
+        },
+        "error": {
+          "type": "string",
+          "maxLength": 2048
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "judgedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "problemId",
+        "problemTitle",
+        "language",
+        "code",
+        "status",
+        "verdict",
+        "createdAt"
+      ]
+    },
+    "PlatformMeta": {
+      "title": "PlatformMeta",
+      "description": "Platform seed and metadata record written by admins.",
+      "type": "object",
+      "properties": {
+        "seededAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "demoData": {
+          "type": "boolean"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 500
+        }
+      },
+      "required": ["seededAt", "demoData"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles containing PII (email) and role."
+    },
+    "/problems/{problemId}": {
+      "schema": { "$ref": "#/entities/Problem" },
+      "description": "Programming problem library."
+    },
+    "/problems/{problemId}/hiddenTestCases/{caseId}": {
+      "schema": { "$ref": "#/entities/HiddenTestCase" },
+      "description": "Admin-only hidden test cases for judging."
+    },
+    "/contests/{contestId}": {
+      "schema": { "$ref": "#/entities/Contest" },
+      "description": "Contests with schedule, lifecycle, and visibility."
+    },
+    "/contestParticipants/{docId}": {
+      "schema": { "$ref": "#/entities/ContestParticipant" },
+      "description": "Contest participant registrations."
+    },
+    "/contestStandings/{contestId}": {
+      "schema": { "$ref": "#/entities/ContestStandings" },
+      "description": "Server-computed live standings per contest."
+    },
+    "/submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/Submission" },
+      "description": "Participant code submissions and judge verdicts."
+    },
+    "/meta/{docId}": {
+      "schema": { "$ref": "#/entities/PlatformMeta" },
+      "description": "Platform metadata."
+    }
+  }
+}

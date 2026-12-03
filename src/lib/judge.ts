@@ -98,7 +98,7 @@ export class JudgeError extends Error {
  * server-side with its own service credentials.
  */
 export async function callJudge(request: JudgeRequest): Promise<RunResponse | SubmitResponse> {
-  const user = auth.currentUser
+  const user = auth?.currentUser ?? null
   if (!user) throw new JudgeError(401, 'You must be signed in to run or submit code.')
   const idToken = await user.getIdToken()
   const response = await fetch('/api/judge/run', {

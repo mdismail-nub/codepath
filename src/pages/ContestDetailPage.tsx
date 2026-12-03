@@ -3,12 +3,13 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Badge, DemoBadge } from '../components/Badge'
 import { Button, ButtonLink } from '../components/Button'
+import { ConfigNotice } from '../components/ConfigNotice'
 import { PageContainer } from '../components/Layout'
 import { StandingsTable } from '../components/StandingsTable'
 import { EmptyState, Spinner } from '../components/StatCard'
 import { useAuth } from '../contexts/AuthContext'
 import { useServerNow } from '../lib/clock'
-import { db } from '../lib/firebase'
+import { db, isFirebaseConfigured } from '../lib/firebase'
 import {
   computeDisplayStatus,
   contestInviteUrl,
@@ -16,12 +17,15 @@ import {
   countUniqueParticipants,
   getLifecycle,
   isContestRunning,
+  isPubliclyVisible,
+  isSafeHttpUrl,
   verifyAccessCode,
   verifyContestPassword,
 } from '../lib/contests'
 import {
   fetchContestById,
   fetchContestParticipants,
+  fetchContestParticipationDoc,
   fetchProblemById,
   fetchUserSubmissions,
   subscribeContestStandings,
@@ -73,7 +77,7 @@ const inputClass =
  */
 export function ContestDetailPage() {
   const { id } = useParams<{ id: string }>()
-  const { user, profile } = useAuth()
+  const { user, profile, loading: authLoading } = useAuth()
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
   const [contest, setContest] = useState<Contest | null>(null)
@@ -81,7 +85,7 @@ export function ContestDetailPage() {
   const [problems, setProblems] = useState<Map<string, Problem | null>>(new Map())
   const [standings, setStandings] = useState<ContestStandings | null>(null)
   const [ownSubmissions, setOwnSubmissions] = useState<Submission[]>([])
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(isFirebaseConfigured)
   const [denied, setDenied] = useState(false)
   const [notFound, setNotFound] = useState(false)
   const [joining, setJoining] = useState(false)
@@ -101,9 +105,16 @@ export function ContestDetailPage() {
   const isAdmin = profile?.role === 'admin'
 
   useEffect(() => {
-    if (!id) return
+    if (!id || !isFirebaseConfigured) {
+      setLoading(false)
+      return
+    }
+    if (authLoading) return
     const contestId = id
     let cancelled = false
+    setLoading(true)
+    setDenied(false)
+    setNotFound(false)
     async function load() {
       try {
         const loaded = await fetchContestById(contestId)
@@ -113,16 +124,32 @@ export function ContestDetailPage() {
         }
         if (cancelled) return
         setContest(loaded)
-        const [participantList, ownSubs] = await Promise.all([
-          fetchContestParticipants(contestId).catch(() => [] as ContestParticipant[]),
+        const [ownParticipation, ownSubs] = await Promise.all([
+          user
+            ? fetchContestParticipationDoc(contestId, user.uid).catch(() => null)
+            : Promise.resolve(null),
           user
             ? fetchUserSubmissions(user.uid, 200).catch(() => [] as Submission[])
             : Promise.resolve([] as Submission[]),
         ])
         if (cancelled) return
-        setParticipants(participantList)
+        const canListParticipants =
+          isAdmin || isPubliclyVisible(loaded) || Boolean(ownParticipation)
+        const participantList = canListParticipants
+          ? await fetchContestParticipants(contestId).catch(() => [] as ContestParticipant[])
+          : []
+        if (cancelled) return
+        const mergedParticipants =
+          ownParticipation && !participantList.some((p) => p.userId === ownParticipation.userId)
+            ? [...participantList, ownParticipation]
+            : participantList
+        setParticipants(mergedParticipants)
         setOwnSubmissions(ownSubs)
-        if (user) setJoined(participantList.some((p) => p.userId === user.uid))
+        if (user) {
+          setJoined(Boolean(ownParticipation) || mergedParticipants.some((p) => p.userId === user.uid))
+        } else {
+          setJoined(false)
+        }
 
         // Problem titles (a draft problem is unreadable for participants).
         const problemMap = new Map<string, Problem | null>()
@@ -147,20 +174,21 @@ export function ContestDetailPage() {
     return () => {
       cancelled = true
     }
-  }, [id, user])
+  }, [id, user, authLoading, isAdmin])
 
   // Live standings document — the judge function rewrites it after every
   // judged contest submission, so the leaderboard moves without a reload
   // and without anyone reading other participants' submissions (the
   // rules deny that — submission code would leak).
   useEffect(() => {
-    if (!id) return
+    if (!id || !contest) return
+    if (!isPubliclyVisible(contest) && !joined && !isAdmin) return
     return subscribeContestStandings(
       id,
       (doc) => setStandings(doc),
       () => setStandings(null),
     )
-  }, [id])
+  }, [id, contest, joined, isAdmin])
 
   // Private-contest gate: admins bypass it; no code/password set means
   // link-only; otherwise the ?code= param, a remembered unlock, or the
@@ -291,7 +319,7 @@ export function ContestDetailPage() {
   }
 
   const handleJoin = async () => {
-    if (!user || !contest || !profile) return
+    if (!user || !contest) return
     if (
       contest.registrationDeadline &&
       Date.now() > contest.registrationDeadline.toMillis()
@@ -306,6 +334,14 @@ export function ContestDetailPage() {
     setJoinError(null)
     setJoining(true)
     try {
+      const displayName = (
+        profile?.displayName ||
+        user.displayName ||
+        user.email?.split('@')[0] ||
+        'Coder'
+      )
+        .trim()
+        .slice(0, 120)
       const participantRef = doc(db, 'contestParticipants', `${contest.id}_${user.uid}`)
       const existing = await getDoc(participantRef)
       if (existing.exists()) {
@@ -320,7 +356,7 @@ export function ContestDetailPage() {
       await setDoc(participantRef, {
         contestId: contest.id,
         userId: user.uid,
-        displayName: profile.displayName,
+        displayName,
         joinedAt: serverTimestamp(),
       })
       setJoined(true)
@@ -330,8 +366,8 @@ export function ContestDetailPage() {
           id: participantRef.id,
           contestId: contest.id,
           userId: user.uid,
-          displayName: profile.displayName,
-          email: user.email ?? profile.email ?? '',
+          displayName,
+          email: user.email ?? profile?.email ?? '',
           joinedAt: null,
         },
       ])
@@ -355,6 +391,14 @@ export function ContestDetailPage() {
     return (
       <PageContainer>
         <Spinner label="Loading contest…" />
+      </PageContainer>
+    )
+  }
+
+  if (!isFirebaseConfigured) {
+    return (
+      <PageContainer>
+        <ConfigNotice />
       </PageContainer>
     )
   }
@@ -482,9 +526,9 @@ export function ContestDetailPage() {
         ← Back to contests
       </Link>
 
-      {contest.bannerUrl && (
+      {isSafeHttpUrl(contest.bannerUrl) && (
         <img
-          src={contest.bannerUrl}
+          src={contest.bannerUrl!.trim()}
           alt={`${contest.title} banner`}
           className="mt-4 max-h-64 w-full rounded-xl border border-zinc-200 object-cover dark:border-zinc-800"
           onError={(e) => {

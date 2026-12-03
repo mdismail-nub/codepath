@@ -35,7 +35,7 @@ interface ContestHistoryEntry {
 }
 
 export function ProfilePage() {
-  const { user, profile } = useAuth()
+  const { user, profile, loading: authLoading, refreshProfile } = useAuth()
   const [displayName, setDisplayName] = useState('')
   const [bio, setBio] = useState('')
   const [saving, setSaving] = useState(false)
@@ -114,14 +114,25 @@ export function ProfilePage() {
   const handleSave = async (event: FormEvent) => {
     event.preventDefault()
     if (!user) return
+    const nextName = displayName.trim()
+    const nextBio = bio.trim()
+    if (nextName.length < 1 || nextName.length > 120) {
+      setSaveError('Display name must be between 1 and 120 characters.')
+      return
+    }
+    if (nextBio.length > 1000) {
+      setSaveError('Bio must be 1000 characters or fewer.')
+      return
+    }
     setSaveError(null)
     setSavedMessage(null)
     setSaving(true)
     try {
       await updateDoc(doc(db, 'users', user.uid), {
-        displayName: displayName.trim(),
-        bio: bio.trim(),
+        displayName: nextName,
+        bio: nextBio,
       })
+      await refreshProfile()
       setSavedMessage('Profile updated.')
     } catch {
       setSaveError('Could not save your profile. Please try again.')
@@ -130,10 +141,22 @@ export function ProfilePage() {
     }
   }
 
-  if (!user || !profile) {
+  if (authLoading || !user) {
     return (
       <PageContainer>
         <Spinner label="Loading your profile…" />
+      </PageContainer>
+    )
+  }
+
+  if (!profile) {
+    return (
+      <PageContainer>
+        <EmptyState
+          title="Could not load your profile"
+          description="Your user profile record could not be retrieved yet. Try reloading your profile."
+          action={<Button onClick={() => void refreshProfile()}>Retry</Button>}
+        />
       </PageContainer>
     )
   }

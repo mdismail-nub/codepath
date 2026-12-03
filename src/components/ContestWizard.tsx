@@ -7,6 +7,7 @@ import {
   hashAccessCode,
   hashContestPassword,
   isContestRunning,
+  isSafeHttpUrl,
   normalizeContestProblems,
   type ContestProblemDraft,
 } from '../lib/contests'
@@ -140,7 +141,7 @@ export function ContestWizard({
       setError('A description is required.')
       return 0
     }
-    if (bannerUrl.trim() && !/^https?:\/\/.+/.test(bannerUrl.trim())) {
+    if (bannerUrl.trim() && !isSafeHttpUrl(bannerUrl.trim())) {
       setError('The banner must be a full image URL starting with http:// or https://.')
       return 0
     }
@@ -361,7 +362,7 @@ export function ContestWizard({
                 A link to an image shown at the top of the contest page. No upload
                 — paste a URL to an image hosted elsewhere.
               </p>
-              {bannerUrl.trim() && (
+              {isSafeHttpUrl(bannerUrl) && (
                 <img
                   src={bannerUrl.trim()}
                   alt="Contest banner preview"

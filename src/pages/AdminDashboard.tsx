@@ -4,8 +4,10 @@ import { Button, ButtonLink } from '../components/Button'
 import { ContestWizard } from '../components/ContestWizard'
 import { PageContainer } from '../components/Layout'
 import { EmptyState, Spinner, StatCard } from '../components/StatCard'
+import { useAuth } from '../contexts/AuthContext'
 import { computeDisplayStatus, copyText, getLifecycle } from '../lib/contests'
 import { countDocuments, fetchContests, fetchRecentSubmissions } from '../lib/queries'
+import { seedDemoContent } from '../lib/seedDemo'
 import { formatDhaka } from '../lib/time'
 import type { Contest, Submission } from '../lib/types'
 import { AdminProblemsPage } from './AdminProblemsPage'
@@ -25,11 +27,14 @@ const lifecycleTone = {
 } as const
 
 export function AdminDashboard() {
+  const { user } = useAuth()
   const [tab, setTab] = useState<Tab>('overview')
   const [loading, setLoading] = useState(true)
   const [counts, setCounts] = useState({ users: 0, problems: 0, contests: 0, submissions: 0 })
   const [recent, setRecent] = useState<Submission[]>([])
   const [error, setError] = useState<string | null>(null)
+  const [seedMessage, setSeedMessage] = useState<string | null>(null)
+  const [seeding, setSeeding] = useState(false)
   const [created, setCreated] = useState<{ accessCode?: string; inviteUrl: string } | null>(null)
   const [createdTitle, setCreatedTitle] = useState('')
   const [copied, setCopied] = useState<string | null>(null)
@@ -60,6 +65,23 @@ export function AdminDashboard() {
     if (await copyText(text)) {
       setCopied(key)
       window.setTimeout(() => setCopied(null), 2000)
+    }
+  }
+
+  const handleLoadDemo = async () => {
+    setError(null)
+    setSeedMessage(null)
+    setSeeding(true)
+    try {
+      const result = await seedDemoContent(user?.uid ?? null)
+      setSeedMessage(
+        `Loaded ${result.problemsCount} demo problems and ${result.contestsCount} demo contests.`,
+      )
+      await refresh()
+    } catch {
+      setError('Could not load demo data. Check your admin permissions and try again.')
+    } finally {
+      setSeeding(false)
     }
   }
 
@@ -116,6 +138,26 @@ export function AdminDashboard() {
                 <StatCard label="Contests" value={String(counts.contests)} />
                 <StatCard label="Submissions" value={String(counts.submissions)} />
               </div>
+
+              <div className="mt-6 flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-200 bg-white px-5 py-4 dark:border-zinc-800 dark:bg-zinc-900">
+                <div>
+                  <h2 className="text-sm font-semibold text-zinc-900 dark:text-white">
+                    Starter demonstration content
+                  </h2>
+                  <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+                    Load sample problems (with hidden test cases) and contests marked with a Demo badge. Safe to re-run anytime.
+                  </p>
+                </div>
+                <Button variant="secondary" size="sm" onClick={() => void handleLoadDemo()} disabled={seeding}>
+                  {seeding ? 'Loading demo data…' : 'Load demo problems & contests'}
+                </Button>
+              </div>
+
+              {seedMessage && (
+                <p role="status" className="mt-4 rounded-lg bg-emerald-50 px-4 py-3 text-sm text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                  {seedMessage}
+                </p>
+              )}
 
               <section className="mt-10" aria-label="Recent platform activity">
                 <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">

@@ -46,6 +46,30 @@
 //   JUDGE0_API_KEY               optional, sent as X-Auth-Token when set
 
 import { createHash, createPublicKey, createVerify } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+
+interface AppletFirebaseConfig {
+  apiKey?: string
+  projectId?: string
+  firestoreDatabaseId?: string
+}
+
+let cachedAppletConfig: AppletFirebaseConfig | null = null
+function loadAppletConfig(): AppletFirebaseConfig {
+  if (cachedAppletConfig) return cachedAppletConfig
+  try {
+    const configPath = resolve(process.cwd(), 'firebase-applet-config.json')
+    if (existsSync(configPath)) {
+      cachedAppletConfig = JSON.parse(readFileSync(configPath, 'utf8')) as AppletFirebaseConfig
+      return cachedAppletConfig
+    }
+  } catch {
+    // Ignore malformed or unreadable config file and fall back to env vars.
+  }
+  cachedAppletConfig = {}
+  return cachedAppletConfig
+}
 
 export const config = { maxDuration: 60 }
 
@@ -162,8 +186,18 @@ const truncate = (s: string, n = TRUNCATE_LEN) => (s.length > n ? s.slice(0, n) 
 const rateMap = new Map<string, number[]>()
 function rateLimited(key: string): boolean {
   const now = Date.now()
+  if (rateMap.size > 500) {
+    for (const [k, timestamps] of rateMap.entries()) {
+      const active = timestamps.filter((t) => now - t < RATE_WINDOW_MS)
+      if (active.length === 0) rateMap.delete(k)
+      else rateMap.set(k, active)
+    }
+  }
   const hits = (rateMap.get(key) ?? []).filter((t) => now - t < RATE_WINDOW_MS)
-  if (hits.length >= RATE_LIMIT) return true
+  if (hits.length >= RATE_LIMIT) {
+    rateMap.set(key, hits)
+    return true
+  }
   hits.push(now)
   rateMap.set(key, hits)
   return false
@@ -399,16 +433,18 @@ function encodeValue(value: unknown): FirestoreValue {
   return { stringValue: String(value) }
 }
 
-function firestoreBase(projectId: string): string {
-  return `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents`
+function firestoreBase(projectId: string, databaseId = '(default)'): string {
+  const dbId = databaseId || '(default)'
+  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(dbId)}/documents`
 }
 
 async function firestoreGet(
   projectId: string,
   token: string,
   path: string,
+  databaseId = '(default)',
 ): Promise<Record<string, unknown>> {
-  const res = await fetch(`${firestoreBase(projectId)}/${path}`, {
+  const res = await fetch(`${firestoreBase(projectId, databaseId)}/${path}`, {
     headers: { Authorization: `Bearer ${token}` },
   })
   if (res.status === 404) throw Object.assign(new Error('Document not found.'), { status: 404 })
@@ -420,9 +456,10 @@ async function firestoreList(
   projectId: string,
   token: string,
   collectionPath: string,
+  databaseId = '(default)',
 ): Promise<Array<Record<string, unknown>>> {
   const res = await fetch(
-    `${firestoreBase(projectId)}/${collectionPath}?pageSize=${MAX_TEST_CASES}`,
+    `${firestoreBase(projectId, databaseId)}/${collectionPath}?pageSize=${MAX_TEST_CASES}`,
     { headers: { Authorization: `Bearer ${token}` } },
   )
   if (!res.ok) throw new Error(`Firestore read failed (${res.status}).`)
@@ -439,8 +476,9 @@ async function firestoreRunQuery(
   projectId: string,
   token: string,
   structuredQuery: Record<string, unknown>,
+  databaseId = '(default)',
 ): Promise<Array<Record<string, unknown>>> {
-  const res = await fetch(`${firestoreBase(projectId)}:runQuery`, {
+  const res = await fetch(`${firestoreBase(projectId, databaseId)}:runQuery`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ structuredQuery }),
@@ -459,6 +497,7 @@ async function firestorePatchDocument(
   token: string,
   path: string,
   fields: Record<string, unknown>,
+  databaseId = '(default)',
 ): Promise<void> {
   const params = new URLSearchParams()
   const bodyFields: Record<string, FirestoreValue> = {}
@@ -467,7 +506,7 @@ async function firestorePatchDocument(
     bodyFields[key] = encodeValue(value)
   }
   const res = await fetch(
-    `${firestoreBase(projectId)}/${path}?${params.toString()}`,
+    `${firestoreBase(projectId, databaseId)}/${path}?${params.toString()}`,
     {
       method: 'PATCH',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -601,8 +640,21 @@ export default async function handler(req: any, res: any): Promise<void> {
       unknown
     >
 
-    const projectId = process.env.VITE_FIREBASE_PROJECT_ID ?? ''
-    const apiKey = process.env.VITE_FIREBASE_API_KEY ?? ''
+    const pickEnvOrConfig = (envVal: string | undefined, cfgVal: string | undefined): string => {
+      if (envVal && envVal.trim() && !envVal.includes('YOUR_') && envVal !== 'remixed-project-id') {
+        return envVal.trim()
+      }
+      if (cfgVal && cfgVal.trim() && !cfgVal.includes('YOUR_') && cfgVal !== 'remixed-project-id') {
+        return cfgVal.trim()
+      }
+      return ''
+    }
+    const appletConfig = loadAppletConfig()
+    const projectId = pickEnvOrConfig(process.env.VITE_FIREBASE_PROJECT_ID, appletConfig.projectId)
+    const apiKey = pickEnvOrConfig(process.env.VITE_FIREBASE_API_KEY, appletConfig.apiKey)
+    const databaseId =
+      pickEnvOrConfig(process.env.VITE_FIREBASE_DATABASE_ID, appletConfig.firestoreDatabaseId) ||
+      '(default)'
     const judgeEmail = process.env.JUDGE_SERVICE_EMAIL ?? ''
     const judgePassword = process.env.JUDGE_SERVICE_PASSWORD ?? ''
     const judge0Url = (process.env.JUDGE0_URL ?? 'https://ce.judge0.com').replace(/\/$/, '')
@@ -684,7 +736,7 @@ export default async function handler(req: any, res: any): Promise<void> {
 
     let problem: Record<string, unknown>
     try {
-      const doc = await firestoreGet(projectId, serviceTokenValue, `problems/${problemId}`)
+      const doc = await firestoreGet(projectId, serviceTokenValue, `problems/${problemId}`, databaseId)
       problem = decodeDoc(doc as { fields?: Record<string, FirestoreValue> })
     } catch (err) {
       const status = (err as { status?: number }).status
@@ -703,42 +755,20 @@ export default async function handler(req: any, res: any): Promise<void> {
         ? problem.memoryLimitMb
         : 256
     const points = typeof problem.points === 'number' ? problem.points : 0
+    const requestContestId =
+      typeof contestId === 'string' && contestId ? contestId : null
 
-    let cases: Array<{ input: string; output: string }>
-    if (mode === 'run') {
-      const samples = problem.sampleTestCases
-      if (!Array.isArray(samples) || samples.length === 0) {
-        send(400, { error: 'This problem has no sample test cases to run against.' })
-        return
-      }
-      cases = (samples as Array<Record<string, unknown>>)
-        .slice(0, MAX_TEST_CASES)
-        .map((s) => ({ input: String(s.input ?? ''), output: String(s.output ?? '') }))
-    } else {
-      const hidden = await firestoreList(
-        projectId,
-        serviceTokenValue,
-        `problems/${problemId}/hiddenTestCases`,
-      )
-      if (hidden.length === 0) {
-        await markSubmission(projectId, serviceTokenValue, submissionId as string, {
-          status: 'internal-error',
-          verdict: VERDICT_LABEL['internal-error'],
-          error: 'This problem has no hidden test cases configured.',
-          judgedAt: new Date(),
-        }).catch(() => undefined)
-        send(502, { error: 'This problem has no hidden test cases configured.' })
-        return
-      }
-      cases = hidden.slice(0, MAX_TEST_CASES).map((h) => ({
-        input: String(h.input ?? ''),
-        output: String(h.output ?? ''),
-      }))
+    if (
+      !requestContestId &&
+      typeof problem.status === 'string' &&
+      problem.status !== 'published'
+    ) {
+      send(403, { error: 'This problem is not published yet.' })
+      return
     }
 
-    // Submit mode: the submission must exist and belong to the caller.
-    // `contestForStandings` keeps the contest document for the standings
-    // recompute after a successful judgement (see below).
+    // Submit mode: verify submission ownership, replay status, and contest
+    // gates BEFORE loading hidden test cases or executing code.
     let contestForStandings: { id: string; data: Record<string, unknown> } | null = null
     if (mode === 'submit') {
       let submission: Record<string, unknown>
@@ -747,6 +777,7 @@ export default async function handler(req: any, res: any): Promise<void> {
           projectId,
           serviceTokenValue,
           `submissions/${submissionId as string}`,
+          databaseId,
         )
         submission = decodeDoc(doc as { fields?: Record<string, FirestoreValue> })
       } catch (err) {
@@ -765,15 +796,11 @@ export default async function handler(req: any, res: any): Promise<void> {
         send(400, { error: 'Submission does not belong to this problem.' })
         return
       }
+      if (submission.status !== 'pending') {
+        send(409, { error: 'This submission has already been judged or is currently running.' })
+        return
+      }
 
-      // Contest gate (Prompt 5): when the submission belongs to a contest
-      // — from the submission document, or from the request — the contest
-      // must exist, contain this problem, be running right now (server
-      // time, never the caller's clock), and the caller must be
-      // registered. A submission made after the contest ends is rejected
-      // here, before any judging happens.
-      const requestContestId =
-        typeof contestId === 'string' && contestId ? contestId : null
       const docContestId =
         typeof submission.contestId === 'string' && submission.contestId
           ? (submission.contestId as string)
@@ -790,6 +817,7 @@ export default async function handler(req: any, res: any): Promise<void> {
             projectId,
             serviceTokenValue,
             `contests/${effectiveContestId}`,
+            databaseId,
           )
           contestData = decodeDoc(doc as { fields?: Record<string, FirestoreValue> })
         } catch (err) {
@@ -822,6 +850,7 @@ export default async function handler(req: any, res: any): Promise<void> {
             projectId,
             serviceTokenValue,
             `contestParticipants/${effectiveContestId}_${uid}`,
+            databaseId,
           )
           participantExists = true
         } catch (err) {
@@ -829,7 +858,12 @@ export default async function handler(req: any, res: any): Promise<void> {
           if (status !== 404) throw err
         }
         const gate = validateContestSubmission({
-          contest: { problemIds: contestProblemIds, startMs, endMs },
+          contest: {
+            problemIds: contestProblemIds,
+            startMs,
+            endMs,
+            lifecycle: typeof contestData.lifecycle === 'string' ? contestData.lifecycle : null,
+          },
           problemId,
           participantExists,
           nowMs: Date.now(),
@@ -841,10 +875,55 @@ export default async function handler(req: any, res: any): Promise<void> {
         contestForStandings = { id: effectiveContestId, data: contestData }
       }
 
-      await markSubmission(projectId, serviceTokenValue, submissionId as string, {
-        status: 'judging',
-        verdict: VERDICT_LABEL.judging,
-      }).catch(() => undefined)
+      await markSubmission(
+        projectId,
+        serviceTokenValue,
+        submissionId as string,
+        {
+          status: 'judging',
+          verdict: VERDICT_LABEL.judging,
+        },
+        databaseId,
+      ).catch(() => undefined)
+    }
+
+    let cases: Array<{ input: string; output: string }>
+    if (mode === 'run') {
+      const samples = problem.sampleTestCases
+      if (!Array.isArray(samples) || samples.length === 0) {
+        send(400, { error: 'This problem has no sample test cases to run against.' })
+        return
+      }
+      cases = (samples as Array<Record<string, unknown>>)
+        .slice(0, MAX_TEST_CASES)
+        .map((s) => ({ input: String(s.input ?? ''), output: String(s.output ?? '') }))
+    } else {
+      const hidden = await firestoreList(
+        projectId,
+        serviceTokenValue,
+        `problems/${problemId}/hiddenTestCases`,
+        databaseId,
+      )
+      if (hidden.length === 0) {
+        await markSubmission(
+          projectId,
+          serviceTokenValue,
+          submissionId as string,
+          {
+            status: 'internal-error',
+            verdict: VERDICT_LABEL['internal-error'],
+            error: 'This problem has no hidden test cases configured.',
+            judgedAt: new Date(),
+          },
+          databaseId,
+        ).catch(() => undefined)
+        send(502, { error: 'This problem has no hidden test cases configured.' })
+        return
+      }
+      cases = hidden.slice(0, MAX_TEST_CASES).map((h) => ({
+        input: String(h.input ?? ''),
+        output: String(h.output ?? ''),
+      }))
     }
 
     // --- Execute cases on Judge0 (sandboxed; never in this process) ---
@@ -901,17 +980,23 @@ export default async function handler(req: any, res: any): Promise<void> {
       const message =
         judgeFailed ?? 'Not all test cases could be judged before the deadline.'
       if (mode === 'submit') {
-        await markSubmission(projectId, serviceTokenValue, submissionId as string, {
-          status: 'internal-error',
-          verdict: VERDICT_LABEL['internal-error'],
-          timeMs: maxTimeMs ?? 0,
-          memoryKb: maxMemoryKb ?? 0,
-          passedCases,
-          totalCases: cases.length,
-          score: 0,
-          error: message,
-          judgedAt: new Date(),
-        }).catch(() => undefined)
+        await markSubmission(
+          projectId,
+          serviceTokenValue,
+          submissionId as string,
+          {
+            status: 'internal-error',
+            verdict: VERDICT_LABEL['internal-error'],
+            timeMs: maxTimeMs ?? 0,
+            memoryKb: maxMemoryKb ?? 0,
+            passedCases,
+            totalCases: cases.length,
+            score: 0,
+            error: message,
+            judgedAt: new Date(),
+          },
+          databaseId,
+        ).catch(() => undefined)
       }
       send(502, { error: `Judge service failed: ${message}` })
       return
@@ -961,16 +1046,22 @@ export default async function handler(req: any, res: any): Promise<void> {
 
     // Submit mode: persist the verdict and return NO hidden test content.
     const score = verdict === 'accepted' ? points : 0
-    await markSubmission(projectId, serviceTokenValue, submissionId as string, {
-      status: verdict,
-      verdict: VERDICT_LABEL[verdict],
-      timeMs: maxTimeMs ?? 0,
-      memoryKb: maxMemoryKb ?? 0,
-      passedCases,
-      totalCases: cases.length,
-      score,
-      judgedAt: new Date(),
-    }).catch((err) => {
+    await markSubmission(
+      projectId,
+      serviceTokenValue,
+      submissionId as string,
+      {
+        status: verdict,
+        verdict: VERDICT_LABEL[verdict],
+        timeMs: maxTimeMs ?? 0,
+        memoryKb: maxMemoryKb ?? 0,
+        passedCases,
+        totalCases: cases.length,
+        score,
+        judgedAt: new Date(),
+      },
+      databaseId,
+    ).catch((err) => {
       throw new Error(`Judged as ${verdict} but failed to save the result: ${(err as Error).message}`)
     })
     // Standings: recompute the contest's leaderboard (best-effort — a
@@ -982,6 +1073,7 @@ export default async function handler(req: any, res: any): Promise<void> {
         serviceTokenValue,
         contestForStandings.id,
         contestForStandings.data,
+        databaseId,
       ).catch((err) => {
         console.error('Standings recompute failed:', (err as Error).message)
       })
@@ -1017,12 +1109,14 @@ async function markSubmission(
   token: string,
   submissionId: string,
   fields: Record<string, unknown>,
+  databaseId = '(default)',
 ): Promise<void> {
   await firestorePatchDocument(
     projectId,
     token,
     `submissions/${encodeURIComponent(submissionId)}`,
     fields,
+    databaseId,
   )
 }
 
@@ -1209,13 +1303,21 @@ export function buildStandingsRows(args: {
  * authority — a participant's local clock can never extend a contest.
  */
 export function validateContestSubmission(args: {
-  contest: { problemIds: string[]; startMs: number | null; endMs: number | null } | null
+  contest: {
+    problemIds: string[]
+    startMs: number | null
+    endMs: number | null
+    lifecycle?: string | null
+  } | null
   problemId: string
   participantExists: boolean
   nowMs: number
 }): { status: number; error: string } | null {
   const { contest, problemId, participantExists, nowMs } = args
   if (!contest) return { status: 404, error: 'Contest not found.' }
+  if (contest.lifecycle === 'draft' || contest.lifecycle === 'cancelled') {
+    return { status: 403, error: 'This contest is not open for submissions.' }
+  }
   if (!contest.problemIds.includes(problemId)) {
     return { status: 400, error: 'This problem is not part of the contest.' }
   }
@@ -1245,6 +1347,7 @@ export async function refreshContestStandings(
   token: string,
   contestId: string,
   contest: Record<string, unknown>,
+  databaseId = '(default)',
 ): Promise<void> {
   const rawEntries = Array.isArray(contest.contestProblems)
     ? (contest.contestProblems as Array<Record<string, unknown>>)
@@ -1280,16 +1383,21 @@ export async function refreshContestStandings(
     compileErrorCountsAsPenalty: scoringRaw.compileErrorCountsAsPenalty === true,
   }
 
-  const participantDocs = await firestoreRunQuery(projectId, token, {
-    from: [{ collectionId: 'contestParticipants' }],
-    where: {
-      fieldFilter: {
-        field: { fieldPath: 'contestId' },
-        op: 'EQUAL',
-        value: { stringValue: contestId },
+  const participantDocs = await firestoreRunQuery(
+    projectId,
+    token,
+    {
+      from: [{ collectionId: 'contestParticipants' }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: 'contestId' },
+          op: 'EQUAL',
+          value: { stringValue: contestId },
+        },
       },
     },
-  })
+    databaseId,
+  )
   const participants: StandingsParticipant[] = participantDocs.map((d) => ({
     userId: String(d.userId ?? ''),
     displayName: String(d.displayName ?? ''),
@@ -1298,16 +1406,21 @@ export async function refreshContestStandings(
   const submissions: StandingsSubmission[] = []
   for (let i = 0; i < problemIds.length; i += 10) {
     const chunk = problemIds.slice(i, i + 10)
-    const docs = await firestoreRunQuery(projectId, token, {
-      from: [{ collectionId: 'submissions' }],
-      where: {
-        fieldFilter: {
-          field: { fieldPath: 'problemId' },
-          op: 'IN',
-          value: { arrayValue: { values: chunk.map((id) => ({ stringValue: id })) } },
+    const docs = await firestoreRunQuery(
+      projectId,
+      token,
+      {
+        from: [{ collectionId: 'submissions' }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'problemId' },
+            op: 'IN',
+            value: { arrayValue: { values: chunk.map((id) => ({ stringValue: id })) } },
+          },
         },
       },
-    })
+      databaseId,
+    )
     for (const d of docs) {
       const createdMs =
         typeof d.createdAt === 'string' ? Date.parse(d.createdAt) : Number.NaN
@@ -1328,12 +1441,18 @@ export async function refreshContestStandings(
     endMs,
     config,
   })
-  await firestorePatchDocument(projectId, token, `contestStandings/${contestId}`, {
-    contestId,
-    scoringType: config.type,
-    updatedAtMs: Date.now(),
-    rows,
-  })
+  await firestorePatchDocument(
+    projectId,
+    token,
+    `contestStandings/${contestId}`,
+    {
+      contestId,
+      scoringType: config.type,
+      updatedAtMs: Date.now(),
+      rows,
+    },
+    databaseId,
+  )
 }
 
 /**

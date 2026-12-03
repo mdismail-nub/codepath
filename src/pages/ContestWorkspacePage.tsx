@@ -11,11 +11,13 @@ import { useServerNow } from '../lib/clock'
 import {
   computeDisplayStatus,
   getLifecycle,
+  isPubliclyVisible,
 } from '../lib/contests'
 import { SUBMISSION_STATUS_LABEL } from '../lib/judge'
 import {
   fetchContestById,
   fetchContestParticipants,
+  fetchContestParticipationDoc,
   fetchProblemById,
   fetchUserSubmissions,
   subscribeContestStandings,
@@ -109,12 +111,22 @@ export function ContestWorkspacePage() {
         }
         if (cancelled) return
         setContest(loaded)
-        const [participantList, ownSubs] = await Promise.all([
-          fetchContestParticipants(contestId).catch(() => [] as ContestParticipant[]),
+        const [ownParticipation, ownSubs] = await Promise.all([
+          fetchContestParticipationDoc(contestId, uid).catch(() => null),
           fetchUserSubmissions(uid, 200).catch(() => [] as Submission[]),
         ])
         if (cancelled) return
-        setParticipants(participantList)
+        const canListParticipants =
+          isAdmin || isPubliclyVisible(loaded) || Boolean(ownParticipation)
+        const participantList = canListParticipants
+          ? await fetchContestParticipants(contestId).catch(() => [] as ContestParticipant[])
+          : []
+        if (cancelled) return
+        const mergedParticipants =
+          ownParticipation && !participantList.some((p) => p.userId === ownParticipation.userId)
+            ? [...participantList, ownParticipation]
+            : participantList
+        setParticipants(mergedParticipants)
         setOwnSubmissions(ownSubs)
         const problemMap = new Map<string, Problem | null>()
         await Promise.all(
@@ -137,18 +149,28 @@ export function ContestWorkspacePage() {
     return () => {
       cancelled = true
     }
-  }, [id, user])
+  }, [id, user, isAdmin])
+
+  const displayStatus = contest ? computeDisplayStatus(contest, nowMs) : 'upcoming'
+  const running = displayStatus === 'running'
+  const ended = displayStatus === 'ended'
+
+  const joined = useMemo(
+    () => (user ? participants.some((p) => p.userId === user.uid) : false),
+    [participants, user],
+  )
 
   // Live standings document (recomputed server-side after every judged
   // contest submission).
   useEffect(() => {
-    if (!id) return
+    if (!id || !contest) return
+    if (!isPubliclyVisible(contest) && !joined && !isAdmin) return
     return subscribeContestStandings(
       id,
       (doc) => setStandings(doc),
       () => setStandings(null),
     )
-  }, [id])
+  }, [id, contest, joined, isAdmin])
 
   // Refresh the participant's own submissions after they submit.
   useEffect(() => {
@@ -164,14 +186,7 @@ export function ContestWorkspacePage() {
     }
   }, [user, refreshNonce])
 
-  const displayStatus = contest ? computeDisplayStatus(contest, nowMs) : 'upcoming'
-  const running = displayStatus === 'running'
-  const ended = displayStatus === 'ended'
-
-  const joined = useMemo(
-    () => (user ? participants.some((p) => p.userId === user.uid) : false),
-    [participants, user],
-  )
+  // (displayStatus, running, ended, joined computed above)
 
   const sortedEntries = useMemo(
     () =>

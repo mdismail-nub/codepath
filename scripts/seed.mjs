@@ -25,6 +25,8 @@
  * admin account used to write the admin-only data).
  */
 
+import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { initializeApp } from 'firebase/app'
 import { getAuth, signInWithEmailAndPassword } from 'firebase/auth'
 import {
@@ -40,32 +42,45 @@ import {
   where,
 } from 'firebase/firestore'
 
-const required = [
-  'VITE_FIREBASE_API_KEY',
-  'VITE_FIREBASE_AUTH_DOMAIN',
-  'VITE_FIREBASE_PROJECT_ID',
-  'VITE_FIREBASE_STORAGE_BUCKET',
-  'VITE_FIREBASE_MESSAGING_SENDER_ID',
-  'VITE_FIREBASE_APP_ID',
-]
+const appletConfigPath = resolve(process.cwd(), 'firebase-applet-config.json')
+const appletConfig = existsSync(appletConfigPath)
+  ? JSON.parse(readFileSync(appletConfigPath, 'utf8'))
+  : {}
 
-const missing = required.filter((key) => !process.env[key])
+const pickSeedConfig = (envVal, cfgVal) => {
+  if (typeof envVal === 'string' && envVal.trim() && !envVal.includes('YOUR_') && envVal !== 'remixed-project-id') {
+    return envVal.trim()
+  }
+  if (typeof cfgVal === 'string' && cfgVal.trim() && !cfgVal.includes('YOUR_') && cfgVal !== 'remixed-project-id') {
+    return cfgVal.trim()
+  }
+  return ''
+}
+
+const firebaseConfig = {
+  apiKey: pickSeedConfig(process.env.VITE_FIREBASE_API_KEY, appletConfig.apiKey),
+  authDomain: pickSeedConfig(process.env.VITE_FIREBASE_AUTH_DOMAIN, appletConfig.authDomain),
+  projectId: pickSeedConfig(process.env.VITE_FIREBASE_PROJECT_ID, appletConfig.projectId),
+  storageBucket: pickSeedConfig(process.env.VITE_FIREBASE_STORAGE_BUCKET, appletConfig.storageBucket),
+  messagingSenderId: pickSeedConfig(
+    process.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+    appletConfig.messagingSenderId,
+  ),
+  appId: pickSeedConfig(process.env.VITE_FIREBASE_APP_ID, appletConfig.appId),
+}
+
+const missing = Object.entries(firebaseConfig)
+  .filter(([, value]) => !value)
+  .map(([key]) => key)
 if (missing.length > 0) {
-  console.error(`Missing environment variables: ${missing.join(', ')}`)
-  console.error('Run with: node --env-file=.env scripts/seed.mjs')
+  console.error(`Missing Firebase configuration fields: ${missing.join(', ')}`)
+  console.error('Provide .env or firebase-applet-config.json before running scripts/seed.mjs.')
   process.exit(1)
 }
 
-const app = initializeApp({
-  apiKey: process.env.VITE_FIREBASE_API_KEY,
-  authDomain: process.env.VITE_FIREBASE_AUTH_DOMAIN,
-  projectId: process.env.VITE_FIREBASE_PROJECT_ID,
-  storageBucket: process.env.VITE_FIREBASE_STORAGE_BUCKET,
-  messagingSenderId: process.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
-  appId: process.env.VITE_FIREBASE_APP_ID,
-})
-
-const db = getFirestore(app)
+const databaseId = pickSeedConfig(process.env.VITE_FIREBASE_DATABASE_ID, appletConfig.firestoreDatabaseId)
+const app = initializeApp(firebaseConfig)
+const db = databaseId ? getFirestore(app, databaseId) : getFirestore(app)
 
 // Demo problems/contests are admin-only writes under firestore.rules, so
 // the seed signs in as an admin. Provide SEED_ADMIN_EMAIL and

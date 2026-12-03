@@ -3,12 +3,16 @@ import { Link } from 'react-router-dom'
 import { ButtonLink } from '../components/Button'
 import { ContestCard, ProblemCard } from '../components/Cards'
 import { ConfigNotice } from '../components/ConfigNotice'
+import { useAuth } from '../contexts/AuthContext'
+import { computeDisplayStatus } from '../lib/contests'
 import { isFirebaseConfigured } from '../lib/firebase'
-import { countDocuments, countPublishedProblems, fetchContestParticipantCounts, fetchPublicContests, fetchProblems } from '../lib/queries'
+import { countDocuments, countPublicContests, countPublishedProblems, fetchContestParticipantCounts, fetchPublicContests, fetchProblems } from '../lib/queries'
 import type { Contest, Problem } from '../lib/types'
 import { StatCard, Spinner } from '../components/StatCard'
 
 export function LandingPage() {
+  const { profile, loading: authLoading } = useAuth()
+  const isAdmin = !authLoading && profile?.role === 'admin'
   const [loading, setLoading] = useState(isFirebaseConfigured)
   const [stats, setStats] = useState<{
     users: number | null
@@ -26,41 +30,63 @@ export function LandingPage() {
   useEffect(() => {
     if (!isFirebaseConfigured) return
     let cancelled = false
-    async function load() {
+    async function loadPublic() {
       try {
-        // Each piece loads independently. Visitor-visible counts (users,
-        // submissions) are protected by the Firestore rules, so they resolve
-        // to null for signed-out visitors and render as "—" instead of
-        // failing the whole page. Problems and contests are public.
-        const [users, problemsCount, contestsCount, submissionsCount, allProblems, allContests] =
+        const [problemsCount, contestsCount, allProblems, allContests] =
           await Promise.all([
-            countDocuments('users').catch(() => null),
             countPublishedProblems().catch(() => null),
-            countDocuments('contests').catch(() => null),
-            countDocuments('submissions').catch(() => null),
+            countPublicContests().catch(() => null),
             fetchProblems().catch(() => [] as Problem[]),
             fetchPublicContests().catch(() => [] as Contest[]),
           ])
         if (cancelled) return
-        setStats({
-          users,
+        setStats((prev) => ({
+          ...prev,
           problems: problemsCount,
           contests: contestsCount,
-          submissions: submissionsCount,
-        })
+        }))
         setProblems(allProblems.slice(0, 6))
-        setContests(allContests.filter((c) => c.status !== 'ended').slice(0, 3))
+        setContests(allContests.filter((c) => computeDisplayStatus(c) !== 'ended').slice(0, 3))
       } catch {
         if (!cancelled) setError('Could not load platform data. Check your Firebase setup.')
       } finally {
         if (!cancelled) setLoading(false)
       }
     }
-    load()
+    loadPublic()
     return () => {
       cancelled = true
     }
   }, [])
+
+  // Registered user and global submission counts are admin-only in Firestore rules;
+  // only query them once auth confirms the signed-in user has admin role.
+  useEffect(() => {
+    if (!isFirebaseConfigured) return
+    if (!isAdmin) {
+      setStats((prev) =>
+        prev.users === null && prev.submissions === null
+          ? prev
+          : { ...prev, users: null, submissions: null },
+      )
+      return
+    }
+    let cancelled = false
+    Promise.all([
+      countDocuments('users').catch(() => null),
+      countDocuments('submissions').catch(() => null),
+    ]).then(([users, submissionsCount]) => {
+      if (cancelled) return
+      setStats((prev) => ({
+        ...prev,
+        users,
+        submissions: submissionsCount,
+      }))
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [isAdmin])
 
   // Live participant counts, counted from actual registrations (never
   // from a stored counter). Contests whose count cannot be read keep no

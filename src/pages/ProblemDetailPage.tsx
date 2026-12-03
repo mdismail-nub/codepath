@@ -3,12 +3,13 @@ import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { Badge, DemoBadge } from '../components/Badge'
 import { ButtonLink } from '../components/Button'
+import { ConfigNotice } from '../components/ConfigNotice'
 import { ContestEditor } from '../components/ContestEditor'
 import { PageContainer } from '../components/Layout'
 import { ProblemStatement } from '../components/ProblemStatement'
 import { EmptyState, Spinner } from '../components/StatCard'
 import { useAuth } from '../contexts/AuthContext'
-import { db } from '../lib/firebase'
+import { db, isFirebaseConfigured } from '../lib/firebase'
 import { fetchUserProblemSubmissions, mapProblem } from '../lib/queries'
 import type { Problem } from '../lib/types'
 
@@ -26,19 +27,26 @@ const statusTone = {
 
 export function ProblemDetailPage() {
   const { id } = useParams<{ id: string }>()
-  const { user, profile } = useAuth()
+  const { user, profile, loading: authLoading } = useAuth()
   const isAdmin = profile?.role === 'admin'
 
   const [problem, setProblem] = useState<Problem | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(isFirebaseConfigured)
   const [notFound, setNotFound] = useState(false)
   const [unavailable, setUnavailable] = useState(false)
   const [solved, setSolved] = useState(false)
   const [attempted, setAttempted] = useState(false)
 
   useEffect(() => {
-    if (!id) return
+    if (!id || !isFirebaseConfigured) {
+      setLoading(false)
+      return
+    }
+    if (authLoading) return
     let cancelled = false
+    setLoading(true)
+    setNotFound(false)
+    setUnavailable(false)
     getDoc(doc(db, 'problems', id))
       .then((snapshot) => {
         if (cancelled) return
@@ -66,7 +74,7 @@ export function ProblemDetailPage() {
     return () => {
       cancelled = true
     }
-  }, [id])
+  }, [id, authLoading, isAdmin])
 
   useEffect(() => {
     if (!user || !problem) return
@@ -89,6 +97,14 @@ export function ProblemDetailPage() {
     return (
       <PageContainer>
         <Spinner label="Loading problem…" />
+      </PageContainer>
+    )
+  }
+
+  if (!isFirebaseConfigured) {
+    return (
+      <PageContainer>
+        <ConfigNotice />
       </PageContainer>
     )
   }

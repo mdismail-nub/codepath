@@ -5,6 +5,7 @@ import { ConfigNotice } from '../components/ConfigNotice'
 import { PageContainer } from '../components/Layout'
 import { EmptyState, Spinner } from '../components/StatCard'
 import { useAuth } from '../contexts/AuthContext'
+import { isFirebaseConfigured } from '../lib/firebase'
 import { fetchAllProblems, fetchProblems, fetchUserProblemProgress } from '../lib/queries'
 import type { Difficulty, Problem, ProblemStatus } from '../lib/types'
 
@@ -41,7 +42,7 @@ export function ProblemsPage() {
   const isAdmin = profile?.role === 'admin'
 
   const [problems, setProblems] = useState<Problem[]>([])
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(isFirebaseConfigured)
   const [error, setError] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const [difficulty, setDifficulty] = useState<DifficultyFilter>('All')
@@ -53,6 +54,10 @@ export function ProblemsPage() {
   const [attempted, setAttempted] = useState<Set<string>>(new Set())
 
   useEffect(() => {
+    if (!isFirebaseConfigured) {
+      setLoading(false)
+      return
+    }
     let cancelled = false
     setLoading(true)
     // Admins see every problem (including drafts); everyone else sees only

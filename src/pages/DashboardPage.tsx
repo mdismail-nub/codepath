@@ -1,16 +1,13 @@
 import { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
 import { ButtonLink } from '../components/Button'
 import { ContestCard, ProblemCard } from '../components/Cards'
 import { PageContainer } from '../components/Layout'
-import { EmptyState, Spinner, StatCard } from '../components/StatCard'
+import { RecentSubmissionsWidget } from '../components/RecentSubmissionsWidget'
+import { Spinner, StatCard } from '../components/StatCard'
 import { useAuth } from '../contexts/AuthContext'
-import { fetchContestParticipantCounts, fetchPublicContests, fetchProblems, fetchUserStats, fetchUserSubmissions } from '../lib/queries'
-import { SUBMISSION_STATUS_CLASS, SUBMISSION_STATUS_LABEL } from '../lib/judge'
+import { computeDisplayStatus } from '../lib/contests'
+import { fetchContestParticipantCounts, fetchPublicContests, fetchProblems, fetchUserProblemProgress, fetchUserStats, fetchUserSubmissions } from '../lib/queries'
 import type { Contest, Problem, Submission } from '../lib/types'
-
-const statusLabel = SUBMISSION_STATUS_LABEL
-const statusClass = SUBMISSION_STATUS_CLASS
 
 export function DashboardPage() {
   const { user, profile } = useAuth()
@@ -32,9 +29,13 @@ export function DashboardPage() {
       try {
         // Load each section independently: one failing query (e.g. a
         // permissions or index problem) must not blank the whole dashboard.
-        const [userStats, submissions, allContests, allProblems] = await Promise.all([
+        const [userStats, submissions, progress, allContests, allProblems] = await Promise.all([
           fetchUserStats(uid).catch(() => null),
           fetchUserSubmissions(uid, 5).catch(() => null),
+          fetchUserProblemProgress(uid).catch(() => ({
+            solved: new Set<string>(),
+            attempted: new Set<string>(),
+          })),
           fetchPublicContests().catch(() => [] as Contest[]),
           fetchProblems().catch(() => [] as Problem[]),
         ])
@@ -46,12 +47,9 @@ export function DashboardPage() {
         if (submissions) {
           setRecent(submissions)
         }
-        const solved = new Set(
-          (submissions ?? []).filter((s) => s.status === 'accepted').map((s) => s.problemId),
-        )
-        setContests(allContests.filter((c) => c.status !== 'ended').slice(0, 3))
+        setContests(allContests.filter((c) => computeDisplayStatus(c) !== 'ended').slice(0, 3))
         setRecommended(
-          allProblems.filter((p) => !solved.has(p.id)).slice(0, 3),
+          allProblems.filter((p) => !progress.solved.has(p.id)).slice(0, 3),
         )
       } catch {
         if (!cancelled) setError('Could not load your dashboard. Please try again later.')
@@ -117,47 +115,9 @@ export function DashboardPage() {
           </div>
 
           <div className="mt-10 grid gap-10 lg:grid-cols-5">
-            <section className="lg:col-span-3" aria-label="Recent submissions">
-              <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">
-                Recent submissions
-              </h2>
-              {recent.length === 0 ? (
-                <div className="mt-4">
-                  <EmptyState
-                    title="No submissions yet"
-                    description="Your submissions will show up here once you solve your first problem."
-                    action={<ButtonLink to="/problems">Solve a problem</ButtonLink>}
-                  />
-                </div>
-              ) : (
-                <ul className="mt-4 divide-y divide-zinc-200 rounded-xl border border-zinc-200 bg-white dark:divide-zinc-800 dark:border-zinc-800 dark:bg-zinc-900">
-                  {recent.map((submission) => (
-                    <li key={submission.id} className="flex items-center justify-between gap-4 px-5 py-3.5">
-                      <div className="min-w-0">
-                        <Link
-                          to={`/problems/${submission.problemId}`}
-                          className="block truncate text-sm font-medium text-zinc-900 hover:underline dark:text-white"
-                        >
-                          {submission.problemTitle}
-                        </Link>
-                        <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                          {submission.language} ·{' '}
-                          {submission.createdAt?.toDate().toLocaleDateString() ?? '—'}
-                        </p>
-                      </div>
-                      <span className={`shrink-0 text-sm font-medium ${statusClass[submission.status]}`}>
-                        {statusLabel[submission.status]}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {recent.length > 0 && (
-                <Link to="/submissions" className="mt-3 inline-block text-sm font-medium text-zinc-900 underline-offset-4 hover:underline dark:text-white">
-                  View full submission history →
-                </Link>
-              )}
-            </section>
+            <div className="lg:col-span-3">
+              <RecentSubmissionsWidget submissions={recent} />
+            </div>
 
             <section className="lg:col-span-2" aria-label="Upcoming contests">
               <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">

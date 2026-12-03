@@ -6,15 +6,30 @@ import { friendlyAuthError, useAuth } from '../contexts/AuthContext'
 import { isFirebaseConfigured } from '../lib/firebase'
 
 export function LoginPage() {
-  const { signIn } = useAuth()
+  const { signIn, signInWithGoogle } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
+  const [googleBusy, setGoogleBusy] = useState(false)
 
   const from = (location.state as { from?: string } | null)?.from ?? '/dashboard'
+  const busy = submitting || googleBusy || !isFirebaseConfigured
+
+  const handleGoogleSignIn = async () => {
+    setError(null)
+    setGoogleBusy(true)
+    try {
+      await signInWithGoogle()
+      navigate(from, { replace: true })
+    } catch (err) {
+      setError(friendlyAuthError(err))
+    } finally {
+      setGoogleBusy(false)
+    }
+  }
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
@@ -43,7 +58,46 @@ export function LoginPage() {
         <ConfigNotice />
       </div>
 
-      <form onSubmit={handleSubmit} className="mt-6 space-y-4">
+      <div className="mt-6">
+        <Button
+          type="button"
+          variant="outline"
+          size="lg"
+          className="w-full"
+          disabled={busy}
+          onClick={() => void handleGoogleSignIn()}
+        >
+          <svg className="h-4 w-4" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M21.35 11.1h-9.17v2.98h5.27c-.23 1.24-.92 2.29-1.97 3l3.18 2.47c1.86-1.71 2.93-4.23 2.93-7.21 0-.42-.04-.84-.24-1.24Z"
+            />
+            <path
+              fill="currentColor"
+              d="M12.18 21.5c2.65 0 4.88-.88 6.51-2.38l-3.18-2.47c-.88.59-2 .95-3.33.95-2.56 0-4.73-1.73-5.51-4.05H3.39v2.54A9.81 9.81 0 0 0 12.18 21.5Z"
+            />
+            <path
+              fill="currentColor"
+              d="M6.67 13.55a5.88 5.88 0 0 1 0-3.77V7.24H3.39a9.82 9.82 0 0 0 0 8.85l3.28-2.54Z"
+            />
+            <path
+              fill="currentColor"
+              d="M12.18 5.73c1.44 0 2.74.5 3.76 1.47l2.82-2.82C17.05 2.79 14.82 1.83 12.18 1.83a9.81 9.81 0 0 0-8.79 5.41l3.28 2.54c.78-2.32 2.95-4.05 5.51-4.05Z"
+            />
+          </svg>
+          {googleBusy ? 'Connecting to Google…' : 'Continue with Google'}
+        </Button>
+      </div>
+
+      <div className="relative my-6 flex items-center">
+        <div className="flex-grow border-t border-zinc-200 dark:border-zinc-800" />
+        <span className="mx-3 shrink-0 text-xs uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+          or use email
+        </span>
+        <div className="flex-grow border-t border-zinc-200 dark:border-zinc-800" />
+      </div>
+
+      <form onSubmit={handleSubmit} className="space-y-4">
         <div>
           <label htmlFor="email" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">
             Email
@@ -81,7 +135,7 @@ export function LoginPage() {
           </p>
         )}
 
-        <Button type="submit" className="w-full" size="lg" disabled={submitting || !isFirebaseConfigured}>
+        <Button type="submit" className="w-full" size="lg" disabled={busy}>
           {submitting ? 'Logging in…' : 'Log in'}
         </Button>
       </form>

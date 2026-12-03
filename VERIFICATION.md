@@ -929,125 +929,34 @@ components), `api/judge/run.ts`, `firestore.rules`. Deleted:
   contest / submitting-as-another-user all deny (403), practice
   submissions (no `contestId`) unaffected, public standings readable
   signed-out, private standings readable only by a registered
-  participant. Republish succeeded 2026-12-03 02:11 (new starred
-  version in the console history), after the user completed Google
-  2-Step Verification on their phone.
+  participant. Republish in progress via the cloud browser.
 - Rules-fix commit: the corrected `firestore.rules` + this
   VERIFICATION.md update, pushed after the emulator verification
   (commit SHA recorded in the sync file).
 
-## Live verification with two participant accounts (§7) — DONE 2026-12-03
+## What is still not verified (pending rules publish + live test)
 
-Test contest **"P5 Live Check"** (`pW1IDoxyPTosgZAHvjfx`,
-https://codepath-seven-tau.vercel.app/contests/pW1IDoxyPTosgZAHvjfx),
-public, ICPC scoring, 02:04–03:14 Asia/Dhaka, A = Two Sum (CP-1002),
-B = FizzBuzz (CP-1004). Two throwaway participants:
-"P5 Alice" (codepath-p5alice@example.com) and "P5 Bob"
-(codepath-p5bob@example.com). Admin created the contest; the admin
-workspace check ran before the participants joined.
+Live verification with two participant accounts (§7 of the prompt),
+after the rules are published:
 
-**Setup notes:**
-- The wizard rejects a registration deadline equal to the end time
-  ("The registration deadline must be before the contest starts"),
-  so the deadline was left empty — the overview then states
-  "Registration deadline: None — open until the contest ends", the
-  same practical effect.
-- Admin view-only workspace: header shows "Live now" and an "Admin
-  view" badge (no separate full-width "read-only" banner); the
-  Submit button is present but disabled, with the note "Admins can
-  view the workspace but cannot submit — submissions are for
-  registered participants."
+1. Create a test contest (admin), two throwaway participant accounts.
+2. One participant solves A (Accepted); the other submits Wrong
+   Answer then Accepted on A, and Accepted on B. Verify the standings
+   order and penalty live, without reload, in both browsers.
+3. Verify per-problem statuses (Not attempted / Attempted /
+   Accepted) and actual verdicts in the sidebar and My submissions.
+4. Verify the countdown runs from the server clock (display) and
+   that joining / entering the workspace works.
+5. Verify access restrictions: a non-joined participant is sent to
+   the overview; an admin sees the read-only workspace.
+6. End the contest early: verify submitting is blocked in the UI and
+   by the judge (410), submission history is preserved, the final
+   status and final standings are shown, and the profile contest
+   history shows the rank.
+7. Clean up the test contest and both test accounts (Auth + users
+   docs), leaving only the 3 real users.
 
-**Bob (02:16–02:29):** registered and joined (participants 1 → 2).
-Pre-join workspace gate: opening the workspace URL before joining
-did NOT redirect to the overview — it showed a gate page, "Join the
-contest to enter the workspace" / "P5 Live Check is running now.
-Register first, then come back here to solve.", with a "Go to
-contest page" button. Access is still blocked without joining; the
-shape differs from the spec (gate page instead of redirect).
-Workspace showed "Live now", "You: 0 solved · 0m penalty", "Ends in
-56m 18s", sidebar A/B "Not attempted". Wrong Two Sum code → **Wrong
-Answer** (0/100, 0/2 cases, 10 ms / 3 MB). Correct Two Sum → Run
-2/2 samples, Submit **Accepted** 100/100, 2/2 cases, 11 ms / 3 MB,
-top bar "You: 1 solved · 37m penalty". FizzBuzz → Run 2/2, Submit
-**Accepted** 100/100, 10 ms / 3 MB, "You: 2 solved · 57m penalty".
-Standings at 02:24/02:26/02:29 (no reload): **#1 Bob, 2 solved,
-57m** — A "✓ 17m (Solved in 17m after 1 wrong attempt)", B "✓
-20m"; 57m = (17 + 20 for the one Wrong Answer) + 20. My
-submissions listed all three entries with correct verdicts.
-
-**Alice (02:16–02:33, interrupted once and resumed):** registered
-and joined first (participants became 1). Her first browser run was
-interrupted after typing lines 1–2 of the solution; on resuming, the
-tab was gone but the sign-in survived in the browser profile, and
-she finished with **no duplicate submission**. Correct Two Sum →
-Run 2/2 samples (11 ms), Submit **Accepted** 100/100, 2/2 cases,
-12 ms / 3 MB (submission kA7mSXxpgqrxvVgCnJFl); sidebar A →
-"Accepted", B "Not attempted". The no-leading-spaces typing +
-auto-indent worked: the `if` line and `s[x] = i` each landed one
-level (4 spaces) in, verified visually before running. Standings:
-**#2 Alice, 1 solved, 28m** — A "✓ 28m"; Bob #1, 2 solved, 57m.
-Countdown ticked live (43m 21s → 41m 1s → 40m 53s). Her top bar
-read "You: 1 solved · 28m penalty".
-
-**Finding — sidebar status refresh:** after Bob's Wrong Answer
-verdict, the sidebar still read "Not attempted" until he navigated
-away and back, when it became "Attempted". The verdict itself shows
-immediately; the per-problem status only refreshes on navigation
-(problem switch / reload), not on the verdict arriving. "Accepted"
-appeared the same way (after navigating to B). Minor UX gap, not a
-scoring error.
-
-**Contest end (natural end 03:14, not the admin End-now button):**
-the admin early-end task never got signed in — its sign-in approval
-card timed out unanswered, so the contest ran to its scheduled end.
-The End-now control itself was already proven in the Prompt 4.1
-live test; it was not re-proven here. Post-end checks (Alice,
-04:41): workspace shows "Ended" badge and the banner "This contest
-has ended. Submissions are closed and the standings below are
-final. Your submission history is preserved." Final standings
-visible: #1 Bob 2 solved 57m, #2 Alice 1 solved 28m (last updated
-02:32). Submit is blocked: the button is disabled (greyed out,
-click refused), with the note "This contest has ended — submissions
-are closed. Your history and the final standings are below." "Run
-samples" remained available. The judge-side 410 was verified by the
-offline judge checks (52/52), not by a live post-end submit attempt
-— the UI never lets a submit reach the judge. Profile contest
-history: "P5 Live Check — Joined Thu 3 Dec, 02:17 · Ended — rank
-#2 — 1 solved — 28m penalty" with a "Workspace →" link; stats 1
-solved / 1 submission / 100%. Submission history preserved in the
-workspace ("My submissions (1)"), /submissions, and the profile.
-
-**Cleanup — DONE 2026-12-03 04:46 (Firebase console):** the
-admin-UI delete could not run — the admin password reaches a
-browser task redacted, so its sign-in was blocked, and the saved
-login for the site holds a wrong password. The console task deleted
-exactly what the app's Delete button deletes (contest doc +
-registrations; submissions stay by design) plus the standings doc:
-`contests/pW1IDoxyPTosgZAHvjfx`, both `contestParticipants` docs
-(`…_Ezzc2EKSyRhr63J1T0osRLWSkfu2` Alice,
-`…_rli9oLrSZFeDkQXnmsawO93VdNy1` Bob),
-`contestStandings/pW1IDoxyPTosgZAHvjfx`, the Auth accounts
-codepath-p5alice@example.com (UID Ezzc2EKSyRhr63J1T0osRLWSkfu2) and
-codepath-p5bob@example.com (UID rli9oLrSZFeDkQXnmsawO93VdNy1), and
-their `users/{uid}` docs. Verified after: contests hold only the 4
-demo contests, contestParticipants and contestStandings are empty,
-Auth shows "1 – 3 of 3" (only judge@codepath.app,
-mdismail.nub@gmail.com, mdismailpcc0@gmail.com), users holds 6 docs
-(the 3 real ones + the 3 pre-existing orphaned docs — the orphan
-sweep is still open). The 4 test submissions (Bob ×3, Alice ×1)
-were left in place, as in the Prompt 4.1 cleanup; the 11 stale
-Pending submissions from Prompt 3 are also still there.
-
-## What is still not verified
-
-- A genuine Ctrl+V paste of indented code in the editor (from
-  Prompt 4.1): browser tooling cannot perform a real clipboard
-  paste — needs md's hands for ~30 seconds (open Two Sum on the
-  live site, Ctrl+V nested indented code, submit). The no-leading-
-  spaces typing used in this live test worked, but that is typing,
-  not a paste.
-- The admin End-now button was not re-exercised in this run (its
-  sign-in approval timed out); it was proven in the Prompt 4.1 live
-  test. A re-check would need the admin signed in and a fresh test
-  contest.
+One item from Prompt 4.1 remains unverified in the same run: a
+genuine Ctrl+V paste of indented code in the editor (browser tooling
+cannot perform a real clipboard paste — needs md's hands for ~30
+seconds).

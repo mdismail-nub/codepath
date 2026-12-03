@@ -4,6 +4,7 @@ import { ConfigNotice } from '../components/ConfigNotice'
 import { PageContainer } from '../components/Layout'
 import { EmptyState, Spinner } from '../components/StatCard'
 import { computeDisplayStatus } from '../lib/contests'
+import { isFirebaseConfigured } from '../lib/firebase'
 import { fetchContestParticipantCounts, fetchPublicContests } from '../lib/queries'
 import { formatDhaka } from '../lib/time'
 import type { Contest } from '../lib/types'
@@ -15,11 +16,15 @@ export function ContestsPage() {
   const [participantCounts, setParticipantCounts] = useState<Map<string, number>>(
     new Map(),
   )
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(isFirebaseConfigured)
   const [error, setError] = useState<string | null>(null)
   const [filter, setFilter] = useState<Filter>('all')
 
   useEffect(() => {
+    if (!isFirebaseConfigured) {
+      setLoading(false)
+      return
+    }
     let cancelled = false
     // Public list only: drafts and private contests never appear here.
     fetchPublicContests()
