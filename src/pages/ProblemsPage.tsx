@@ -163,7 +163,7 @@ export function ProblemsPage() {
       </div>
 
       <div className="mt-6 flex flex-col gap-3">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+        <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
           <input
             type="search"
             value={search}
@@ -179,7 +179,7 @@ export function ProblemsPage() {
             value={sort}
             onChange={(e) => setSort(e.target.value as SortKey)}
             aria-label="Sort problems"
-            className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-zinc-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-white"
+            className="w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-zinc-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-white sm:w-auto"
           >
             {SORT_OPTIONS.map((option) => (
               <option key={option.value} value={option.value}>
@@ -194,7 +194,7 @@ export function ProblemsPage() {
               resetPage()
             }}
             aria-label="Filter by topic"
-            className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-zinc-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-white"
+            className="w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-zinc-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-white sm:w-auto"
           >
             {tags.map((t) => (
               <option key={t} value={t}>
@@ -210,7 +210,7 @@ export function ProblemsPage() {
                 resetPage()
               }}
               aria-label="Filter by status"
-              className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-zinc-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-white"
+              className="w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-zinc-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-white sm:w-auto"
             >
               <option value="All">All statuses</option>
               <option value="published">Published</option>
@@ -335,7 +335,7 @@ export function ProblemsPage() {
           </div>
 
           {pageCount > 1 && (
-            <nav className="mt-4 flex items-center justify-center gap-1" aria-label="Pagination">
+            <nav className="mt-4 flex flex-wrap items-center justify-center gap-1" aria-label="Pagination">
               <button
                 type="button"
                 onClick={() => setPage(safePage - 1)}

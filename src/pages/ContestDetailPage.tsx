@@ -1,6 +1,6 @@
 import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore'
 import { useEffect, useMemo, useState } from 'react'
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { Badge, DemoBadge } from '../components/Badge'
 import { Button, ButtonLink } from '../components/Button'
 import { ConfigNotice } from '../components/ConfigNotice'
@@ -19,8 +19,6 @@ import {
   isContestRunning,
   isPubliclyVisible,
   isSafeHttpUrl,
-  verifyAccessCode,
-  verifyContestPassword,
 } from '../lib/contests'
 import {
   fetchContestById,
@@ -35,6 +33,7 @@ import {
   computeStandings,
   scoringConfigFor,
 } from '../lib/scoring'
+import { exportStandingsPdf, exportStandingsPng } from '../lib/standingsExport'
 import { formatCountdown, formatDhaka } from '../lib/time'
 import type {
   Contest,
@@ -57,29 +56,21 @@ const inputClass =
 /**
  * Participant contest page.
  *
- * - Private contests show a locked state until the correct access code or
- *   password is entered (hashes are compared client-side; see the
- *   limitation note in VERIFICATION.md — this gate is UI-level, not a
- *   server-side enforcement).
- * - Join is blocked after the registration deadline, after the contest
- *   ends, and for duplicate joins (participant documents use the
- *   deterministic id `{contestId}_{userId}`).
- * - Problems show their contest letter, points, and unlock time; problems
- *   are locked until the contest starts and until their availableAt.
- *   Registered participants open problems in the contest workspace.
+ * - Private contests hide problems, participants, and standings until the
+ *   signed-in user completes server-side verification via POST /api/contests/join.
+ * - Direct client joins are restricted by Firestore rules to open public
+ *   contests without passwords or access codes.
  * - Live standings come from the server-computed `contestStandings`
  *   document (rewritten by the judge function after every judged contest
- *   submission), so participants see the full leaderboard without anyone
- *   reading other participants' submissions — the Firestore rules deny
- *   that, because submission code would leak.
- * - The countdown uses the server-adjusted clock (src/lib/clock.ts), not
- *   the participant's local clock alone.
+ *   submission), with PDF and PNG export support.
+ * - The countdown uses the server-adjusted clock (src/lib/clock.ts).
  */
 export function ContestDetailPage() {
   const { id } = useParams<{ id: string }>()
   const { user, profile, loading: authLoading } = useAuth()
   const navigate = useNavigate()
-  const [searchParams] = useSearchParams()
+  const location = useLocation()
+  const [searchParams, setSearchParams] = useSearchParams()
   const [contest, setContest] = useState<Contest | null>(null)
   const [participants, setParticipants] = useState<ContestParticipant[]>([])
   const [problems, setProblems] = useState<Map<string, Problem | null>>(new Map())
@@ -90,19 +81,27 @@ export function ContestDetailPage() {
   const [notFound, setNotFound] = useState(false)
   const [joining, setJoining] = useState(false)
   const [joinError, setJoinError] = useState<string | null>(null)
+  const [exportError, setExportError] = useState<string | null>(null)
   const [joined, setJoined] = useState(false)
-  const [unlocked, setUnlocked] = useState(false)
   const [codeInput, setCodeInput] = useState('')
   const [passwordInput, setPasswordInput] = useState('')
-  const [unlockError, setUnlockError] = useState<string | null>(null)
-  const [unlocking, setUnlocking] = useState(false)
-  const [unlockedCode, setUnlockedCode] = useState<string | null>(null)
+  const [reloadNonce, setReloadNonce] = useState(0)
   // Server-adjusted clock for the countdown (src/lib/clock.ts) — the
   // countdown must not trust the participant's local clock alone.
   const { nowMs } = useServerNow()
   const [copied, setCopied] = useState(false)
 
   const isAdmin = profile?.role === 'admin'
+
+  // Capture any ?code= invite parameter into in-memory state and strip it
+  // from the URL bar immediately so access codes do not remain in history.
+  useEffect(() => {
+    const codeParam = searchParams.get('code')
+    if (codeParam) {
+      setCodeInput(codeParam)
+      setSearchParams({}, { replace: true })
+    }
+  }, [searchParams, setSearchParams])
 
   useEffect(() => {
     if (!id || !isFirebaseConfigured) {
@@ -133,9 +132,11 @@ export function ContestDetailPage() {
             : Promise.resolve([] as Submission[]),
         ])
         if (cancelled) return
-        const canListParticipants =
+
+        const isUnlockedView =
           isAdmin || isPubliclyVisible(loaded) || Boolean(ownParticipation)
-        const participantList = canListParticipants
+
+        const participantList = isUnlockedView
           ? await fetchContestParticipants(contestId).catch(() => [] as ContestParticipant[])
           : []
         if (cancelled) return
@@ -151,17 +152,19 @@ export function ContestDetailPage() {
           setJoined(false)
         }
 
-        // Problem titles (a draft problem is unreadable for participants).
+        // Problem titles stay unloaded while a private contest is locked.
         const problemMap = new Map<string, Problem | null>()
-        await Promise.all(
-          loaded.contestProblems.map(async (entry) => {
-            try {
-              problemMap.set(entry.problemId, await fetchProblemById(entry.problemId))
-            } catch {
-              problemMap.set(entry.problemId, null)
-            }
-          }),
-        )
+        if (isUnlockedView) {
+          await Promise.all(
+            loaded.contestProblems.map(async (entry) => {
+              try {
+                problemMap.set(entry.problemId, await fetchProblemById(entry.problemId))
+              } catch {
+                problemMap.set(entry.problemId, null)
+              }
+            }),
+          )
+        }
         if (cancelled) return
         setProblems(problemMap)
       } catch {
@@ -174,66 +177,21 @@ export function ContestDetailPage() {
     return () => {
       cancelled = true
     }
-  }, [id, user, authLoading, isAdmin])
+  }, [id, user, authLoading, isAdmin, reloadNonce])
 
-  // Live standings document — the judge function rewrites it after every
-  // judged contest submission, so the leaderboard moves without a reload
-  // and without anyone reading other participants' submissions (the
-  // rules deny that — submission code would leak).
+  // Live standings document — only subscribed when public, joined, or admin.
   useEffect(() => {
     if (!id || !contest) return
     if (!isPubliclyVisible(contest) && !joined && !isAdmin) return
     return subscribeContestStandings(
       id,
-      (doc) => setStandings(doc),
+      (standingsDoc) => setStandings(standingsDoc),
       () => setStandings(null),
     )
   }, [id, contest, joined, isAdmin])
 
-  // Private-contest gate: admins bypass it; no code/password set means
-  // link-only; otherwise the ?code= param, a remembered unlock, or the
-  // form unlocks the page.
-  useEffect(() => {
-    if (!contest) return
-    if (profile?.role === 'admin') {
-      setUnlocked(true)
-      return
-    }
-    if (contest.visibility !== 'private') {
-      setUnlocked(true)
-      return
-    }
-    if (!contest.accessCodeHash && !contest.passwordHash) {
-      setUnlocked(true)
-      return
-    }
-    if (window.sessionStorage.getItem(`codepath:unlocked:${contest.id}`) === '1') {
-      setUnlocked(true)
-      return
-    }
-    const codeParam = searchParams.get('code')
-    if (codeParam && contest.accessCodeHash) {
-      setCodeInput(codeParam)
-      void (async () => {
-        if (await verifyAccessCode(codeParam, contest.accessCodeHash as string)) {
-          window.sessionStorage.setItem(`codepath:unlocked:${contest.id}`, '1')
-          setUnlockedCode(codeParam)
-          setUnlocked(true)
-        } else {
-          setUnlockError('That access code did not work for this contest.')
-        }
-      })()
-    }
-  }, [contest, searchParams, profile])
-
-  // Countdown ticker while the contest is upcoming or running.
   const displayStatus = contest ? computeDisplayStatus(contest, nowMs) : 'upcoming'
 
-  // Standings rows: the server document when present (with zero rows
-  // merged in for participants who joined after its last recompute);
-  // before any judged submission, the table is computed from the
-  // participant list plus the viewer's own submissions — other
-  // participants correctly read as zero until the document exists.
   const standingsRows: StandingRow[] = useMemo(() => {
     if (!contest) return []
     const config = scoringConfigFor(contest)
@@ -287,92 +245,100 @@ export function ContestDetailPage() {
     )
   }, [contest, standings, participants, ownSubmissions])
 
-  const handleUnlock = async () => {
-    if (!contest) return
-    setUnlockError(null)
-    setUnlocking(true)
-    try {
-      const codeOk =
-        contest.accessCodeHash && codeInput.trim()
-          ? await verifyAccessCode(codeInput, contest.accessCodeHash)
-          : false
-      const passwordOk =
-        contest.passwordHash && passwordInput
-          ? await verifyContestPassword(passwordInput, contest.passwordHash)
-          : false
-      if (codeOk || passwordOk) {
-        window.sessionStorage.setItem(`codepath:unlocked:${contest.id}`, '1')
-        if (codeOk) setUnlockedCode(codeInput.trim())
-        setUnlocked(true)
-      } else {
-        setUnlockError(
-          contest.accessCodeHash && contest.passwordHash
-            ? 'That access code or password did not work for this contest.'
-            : contest.accessCodeHash
-              ? 'That access code did not work for this contest.'
-              : 'That password did not work for this contest.',
-        )
-      }
-    } finally {
-      setUnlocking(false)
-    }
-  }
+  const requiresAccessCode = Boolean(contest?.requiresAccessCode || contest?.accessCodeHash)
+  const requiresPassword = Boolean(contest?.requiresPassword || contest?.passwordHash)
+  const requiresCredential = Boolean(
+    contest && (contest.visibility === 'private' || requiresAccessCode || requiresPassword),
+  )
 
   const handleJoin = async () => {
     if (!user || !contest) return
     if (
       contest.registrationDeadline &&
-      Date.now() > contest.registrationDeadline.toMillis()
+      nowMs > contest.registrationDeadline.toMillis()
     ) {
       setJoinError('Registration for this contest has closed.')
       return
     }
-    if (computeDisplayStatus(contest) === 'ended') {
+    if (computeDisplayStatus(contest, nowMs) === 'ended') {
       setJoinError('This contest has ended.')
       return
     }
+    if (requiresAccessCode && !requiresPassword && !codeInput.trim()) {
+      setJoinError('Enter the contest access code to join.')
+      return
+    }
+    if (requiresPassword && !requiresAccessCode && !passwordInput) {
+      setJoinError('Enter the contest password to join.')
+      return
+    }
+    if (requiresAccessCode && requiresPassword && !codeInput.trim() && !passwordInput) {
+      setJoinError('Enter either the access code or the contest password to join.')
+      return
+    }
+
     setJoinError(null)
     setJoining(true)
     try {
-      const displayName = (
-        profile?.displayName ||
-        user.displayName ||
-        user.email?.split('@')[0] ||
-        'Coder'
-      )
-        .trim()
-        .slice(0, 120)
-      const participantRef = doc(db, 'contestParticipants', `${contest.id}_${user.uid}`)
-      const existing = await getDoc(participantRef)
-      if (existing.exists()) {
+      const idToken = await user.getIdToken()
+      const response = await fetch('/api/contests/join', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contestId: contest.id,
+          accessCode: codeInput.trim(),
+          password: passwordInput,
+          idToken,
+        }),
+      })
+      const payload = (await response.json().catch(() => ({}))) as {
+        joined?: boolean
+        displayName?: string
+        error?: string
+      }
+
+      if (response.ok && payload.joined) {
+        setPasswordInput('')
+        setCodeInput('')
         setJoined(true)
+        setReloadNonce((n) => n + 1)
         return
       }
-      // Participant documents deliberately store NO email address
-      // (Prompt 4.1): emails live only in users/{uid}, so registration
-      // lists can be readable for public contests without exposing
-      // emails. Admin CSV export and participant search resolve the email
-      // from the user profile instead.
-      await setDoc(participantRef, {
-        contestId: contest.id,
-        userId: user.uid,
-        displayName,
-        joinedAt: serverTimestamp(),
-      })
-      setJoined(true)
-      setParticipants((prev) => [
-        ...prev,
-        {
-          id: participantRef.id,
+
+      // Open public contests (no credential required) can fall back to the
+      // Firestore-rules-permitted direct participant doc if the local server
+      // does not have service credentials configured. Private/protected
+      // contests strictly require server-side verification and never fall back.
+      if (response.status === 503 && !requiresCredential) {
+        const displayName = (
+          profile?.displayName ||
+          user.displayName ||
+          user.email?.split('@')[0] ||
+          'Coder'
+        )
+          .trim()
+          .slice(0, 120)
+        const participantRef = doc(db, 'contestParticipants', `${contest.id}_${user.uid}`)
+        const existing = await getDoc(participantRef)
+        if (existing.exists()) {
+          setJoined(true)
+          setReloadNonce((n) => n + 1)
+          return
+        }
+        await setDoc(participantRef, {
           contestId: contest.id,
           userId: user.uid,
           displayName,
-          email: user.email ?? profile?.email ?? '',
-          joinedAt: null,
-        },
-      ])
+          joinedAt: serverTimestamp(),
+        })
+        setJoined(true)
+        setReloadNonce((n) => n + 1)
+        return
+      }
+
+      setJoinError(payload.error || 'Could not join this contest. Please try again.')
     } catch {
-      setJoinError('Could not join this contest. Please try again.')
+      setJoinError('Could not reach the contest registration service. Please try again.')
     } finally {
       setJoining(false)
     }
@@ -380,10 +346,45 @@ export function ContestDetailPage() {
 
   const handleCopyLink = async () => {
     if (!contest) return
-    const url = contestInviteUrl(window.location.origin, contest.id, unlockedCode)
+    const url = contestInviteUrl(window.location.origin, contest.id)
     if (await copyText(url)) {
       setCopied(true)
       window.setTimeout(() => setCopied(false), 2000)
+    }
+  }
+
+  const standingsStatusLabel =
+    displayStatus === 'ended'
+      ? 'Final standings'
+      : displayStatus === 'running'
+        ? 'Live standings'
+        : 'Upcoming'
+
+  const handleExportPdf = () => {
+    if (!contest) return
+    setExportError(null)
+    try {
+      exportStandingsPdf({
+        contest,
+        rows: standingsRows,
+        statusLabel: standingsStatusLabel,
+      })
+    } catch {
+      setExportError('Could not generate the PDF standings file.')
+    }
+  }
+
+  const handleExportPng = () => {
+    if (!contest) return
+    setExportError(null)
+    try {
+      exportStandingsPng({
+        contest,
+        rows: standingsRows,
+        statusLabel: standingsStatusLabel,
+      })
+    } catch {
+      setExportError('Could not generate the PNG standings image.')
     }
   }
 
@@ -413,7 +414,9 @@ export function ContestDetailPage() {
             user ? (
               <ButtonLink to="/contests">Back to contests</ButtonLink>
             ) : (
-              <ButtonLink to="/login">Log in</ButtonLink>
+              <ButtonLink to="/login" state={{ from: location.pathname }}>
+                Log in
+              </ButtonLink>
             )
           }
         />
@@ -440,8 +443,9 @@ export function ContestDetailPage() {
     nowMs > contest.registrationDeadline.toMillis()
   const sortedProblems = [...contest.contestProblems].sort((a, b) => a.order - b.order)
 
-  // Private contest, still locked.
-  if (contest.visibility === 'private' && !unlocked) {
+  // Private contests remain locked until the viewer has joined (server-verified)
+  // or is an admin.
+  if (contest.visibility === 'private' && !joined && !isAdmin) {
     return (
       <PageContainer>
         <Link
@@ -456,62 +460,90 @@ export function ContestDetailPage() {
               {contest.title}
             </h1>
             <Badge tone="blue">Private</Badge>
+            <Badge tone={statusTone[displayStatus]}>
+              {displayStatus === 'running'
+                ? 'Live now'
+                : displayStatus === 'upcoming'
+                  ? 'Upcoming'
+                  : 'Ended'}
+            </Badge>
           </div>
           <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">{contest.description}</p>
           <p className="mt-4 text-sm text-zinc-600 dark:text-zinc-300">
-            This is a private contest. Enter the access code or the contest
-            password to see the problems and join.
+            {requiresAccessCode || requiresPassword
+              ? 'This is a private contest. Sign in and enter the access code or contest password to verify your invitation and join.'
+              : 'This is an invitation-only private contest. Join to view the problems and standings.'}
           </p>
-          <div className="mt-4 space-y-4">
-            {contest.accessCodeHash && (
-              <div>
-                <label htmlFor="cd-code" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">
-                  Access code
-                </label>
-                <input
-                  id="cd-code"
-                  value={codeInput}
-                  onChange={(e) => setCodeInput(e.target.value)}
-                  placeholder="e.g. K7M2QX9P"
-                  autoComplete="off"
-                  className={inputClass}
-                />
+
+          {!user ? (
+            <div className="mt-5 space-y-3">
+              <div className="flex flex-wrap gap-2">
+                <ButtonLink to="/login" state={{ from: `/contests/${contest.id}` }}>
+                  Log in to join
+                </ButtonLink>
+                <ButtonLink to="/register" variant="outline" state={{ from: `/contests/${contest.id}` }}>
+                  Create account
+                </ButtonLink>
               </div>
-            )}
-            {contest.passwordHash && (
-              <div>
-                <label htmlFor="cd-password" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">
-                  Contest password
-                </label>
-                <input
-                  id="cd-password"
-                  type="password"
-                  value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder="Contest password"
-                  autoComplete="off"
-                  className={inputClass}
-                />
-              </div>
-            )}
-            {unlockError && (
-              <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">
-                {unlockError}
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Private contest credentials are verified on the server after you sign in.
               </p>
-            )}
-            <Button onClick={() => void handleUnlock()} disabled={unlocking}>
-              {unlocking ? 'Checking…' : 'Unlock contest'}
-            </Button>
-            {!user && (
-              <p className="text-sm text-zinc-500 dark:text-zinc-400">
-                You will still need to{' '}
-                <Link to="/login" className="font-medium underline underline-offset-4">
-                  log in
-                </Link>{' '}
-                to join once unlocked.
-              </p>
-            )}
-          </div>
+            </div>
+          ) : displayStatus === 'ended' ? (
+            <p className="mt-5 rounded-lg bg-zinc-100 px-3 py-2 text-sm text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
+              This contest has ended and registration is closed.
+            </p>
+          ) : deadlinePassed ? (
+            <p className="mt-5 rounded-lg bg-zinc-100 px-3 py-2 text-sm text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
+              The registration deadline for this contest has passed.
+            </p>
+          ) : (
+            <div className="mt-4 space-y-4">
+              {requiresAccessCode && (
+                <div>
+                  <label htmlFor="cd-code" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                    Access code
+                  </label>
+                  <input
+                    id="cd-code"
+                    value={codeInput}
+                    onChange={(e) => setCodeInput(e.target.value)}
+                    placeholder="e.g. K7M2QX9P"
+                    autoComplete="off"
+                    className={inputClass}
+                  />
+                </div>
+              )}
+              {requiresPassword && (
+                <div>
+                  <label htmlFor="cd-password" className="block text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                    Contest password
+                  </label>
+                  <input
+                    id="cd-password"
+                    type="password"
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    placeholder="Contest password"
+                    autoComplete="off"
+                    className={inputClass}
+                  />
+                </div>
+              )}
+              {joinError && (
+                <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">
+                  {joinError}
+                </p>
+              )}
+              <Button onClick={() => void handleJoin()} disabled={joining}>
+                {joining
+                  ? 'Verifying & joining…'
+                  : requiresAccessCode || requiresPassword
+                    ? 'Verify & join contest'
+                    : 'Join contest'}
+              </Button>
+            </div>
+          )}
         </div>
       </PageContainer>
     )
@@ -538,7 +570,7 @@ export function ContestDetailPage() {
       )}
 
       <div className="mt-4 flex flex-wrap items-start justify-between gap-4">
-        <div>
+        <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="text-3xl font-bold tracking-tight text-zinc-900 dark:text-white">
               {contest.title}
@@ -569,7 +601,7 @@ export function ContestDetailPage() {
             </p>
           )}
         </div>
-        <div className="flex flex-col items-end gap-2">
+        <div className="flex flex-col items-start gap-2 sm:items-end">
           {user ? (
             joined ? (
               <>
@@ -587,12 +619,41 @@ export function ContestDetailPage() {
             ) : deadlinePassed ? (
               <Button disabled>Registration closed</Button>
             ) : (
-              <Button onClick={() => void handleJoin()} disabled={joining}>
-                {joining ? 'Joining…' : 'Join contest'}
-              </Button>
+              <div className="flex w-full flex-col gap-2 sm:w-auto sm:items-end">
+                {(requiresPassword || requiresAccessCode) && (
+                  <div className="flex flex-wrap gap-2">
+                    {requiresAccessCode && (
+                      <input
+                        value={codeInput}
+                        onChange={(e) => setCodeInput(e.target.value)}
+                        placeholder="Access code"
+                        aria-label="Contest access code"
+                        autoComplete="off"
+                        className="w-40 rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-white"
+                      />
+                    )}
+                    {requiresPassword && (
+                      <input
+                        type="password"
+                        value={passwordInput}
+                        onChange={(e) => setPasswordInput(e.target.value)}
+                        placeholder="Contest password"
+                        aria-label="Contest password"
+                        autoComplete="off"
+                        className="w-44 rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-white"
+                      />
+                    )}
+                  </div>
+                )}
+                <Button onClick={() => void handleJoin()} disabled={joining}>
+                  {joining ? 'Joining…' : 'Join contest'}
+                </Button>
+              </div>
             )
           ) : (
-            <Button onClick={() => navigate('/login')}>Log in to join</Button>
+            <Button onClick={() => navigate('/login', { state: { from: `/contests/${contest.id}` } })}>
+              Log in to join
+            </Button>
           )}
           <Button variant="outline" size="sm" onClick={() => void handleCopyLink()}>
             {copied ? 'Link copied ✓' : 'Copy invitation link'}
@@ -615,7 +676,7 @@ export function ContestDetailPage() {
       )}
 
       {joinError && (
-        <p className="mt-4 rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">
+        <p role="alert" className="mt-4 rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-300">
           {joinError}
         </p>
       )}
@@ -624,19 +685,19 @@ export function ContestDetailPage() {
         <section className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900 lg:col-span-3">
           <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">Details</h2>
           <dl className="mt-4 space-y-3 text-sm">
-            <div className="flex justify-between gap-4">
+            <div className="flex flex-wrap justify-between gap-2">
               <dt className="text-zinc-500 dark:text-zinc-400">Starts</dt>
               <dd className="font-medium text-zinc-900 dark:text-white">{formatDhaka(contest.startAt)}</dd>
             </div>
-            <div className="flex justify-between gap-4">
+            <div className="flex flex-wrap justify-between gap-2">
               <dt className="text-zinc-500 dark:text-zinc-400">Ends</dt>
               <dd className="font-medium text-zinc-900 dark:text-white">{formatDhaka(contest.endAt)}</dd>
             </div>
-            <div className="flex justify-between gap-4">
+            <div className="flex flex-wrap justify-between gap-2">
               <dt className="text-zinc-500 dark:text-zinc-400">Duration</dt>
               <dd className="font-medium text-zinc-900 dark:text-white">{contest.durationMinutes} minutes</dd>
             </div>
-            <div className="flex justify-between gap-4">
+            <div className="flex flex-wrap justify-between gap-2">
               <dt className="text-zinc-500 dark:text-zinc-400">Registration deadline</dt>
               <dd className="font-medium text-zinc-900 dark:text-white">
                 {contest.registrationDeadline
@@ -644,15 +705,15 @@ export function ContestDetailPage() {
                   : 'None — open until the contest ends'}
               </dd>
             </div>
-            <div className="flex justify-between gap-4">
+            <div className="flex flex-wrap justify-between gap-2">
               <dt className="text-zinc-500 dark:text-zinc-400">Participants</dt>
               <dd className="font-medium text-zinc-900 dark:text-white">{countUniqueParticipants(participants)}</dd>
             </div>
-            <div className="flex justify-between gap-4">
+            <div className="flex flex-wrap justify-between gap-2">
               <dt className="text-zinc-500 dark:text-zinc-400">Problems</dt>
               <dd className="font-medium text-zinc-900 dark:text-white">{contest.contestProblems.length}</dd>
             </div>
-            <div className="flex justify-between gap-4">
+            <div className="flex flex-wrap justify-between gap-2">
               <dt className="text-zinc-500 dark:text-zinc-400">Scoring</dt>
               <dd className="font-medium text-zinc-900 dark:text-white">
                 {contest.scoring?.type === 'points' ? 'Points' : 'ICPC (solved, then penalty)'}
@@ -739,9 +800,24 @@ export function ContestDetailPage() {
         </section>
 
         <section className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900 lg:col-span-2">
-          <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">
-            Standings {displayStatus === 'ended' ? '(final)' : '(live)'}
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">
+              Standings {displayStatus === 'ended' ? '(final)' : '(live)'}
+            </h2>
+            <div className="flex flex-wrap gap-1.5">
+              <Button variant="outline" size="sm" onClick={handleExportPdf}>
+                Download PDF
+              </Button>
+              <Button variant="outline" size="sm" onClick={handleExportPng}>
+                Download PNG
+              </Button>
+            </div>
+          </div>
+          {exportError && (
+            <p role="alert" className="mt-2 rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700 dark:bg-red-950 dark:text-red-300">
+              {exportError}
+            </p>
+          )}
           {!standings && (
             <p className="mt-1 text-xs text-zinc-400 dark:text-zinc-500">
               No submissions have been judged yet — the table fills in live

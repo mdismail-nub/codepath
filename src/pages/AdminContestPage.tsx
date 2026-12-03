@@ -6,6 +6,8 @@ import {
   getDocs,
   onSnapshot,
   query,
+  serverTimestamp,
+  setDoc,
   Timestamp,
   updateDoc,
   where,
@@ -37,6 +39,7 @@ import {
 } from '../lib/contests'
 import { mapContest, fetchAllProblems } from '../lib/queries'
 import { computeStandings, scoringConfigFor } from '../lib/scoring'
+import { exportStandingsPdf, exportStandingsPng } from '../lib/standingsExport'
 import { formatDhaka } from '../lib/time'
 import type {
   Contest,
@@ -357,7 +360,15 @@ export function AdminContestPage() {
       action: async () => {
         const code = generateAccessCode()
         const hash = await hashAccessCode(code)
-        await updateDoc(doc(db, 'contests', contest.id), { accessCodeHash: hash })
+        await setDoc(
+          doc(db, 'contestSecrets', contest.id),
+          { accessCodeHash: hash, updatedAt: serverTimestamp() },
+          { merge: true },
+        )
+        await updateDoc(doc(db, 'contests', contest.id), {
+          requiresAccessCode: true,
+          accessCodeHash: null,
+        })
         setNewCode(code)
         setMessage('A new access code was generated. It is shown below — it cannot be recovered later.')
       },
@@ -615,52 +626,56 @@ export function AdminContestPage() {
               <section className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900">
                 <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">Details</h2>
                 <dl className="mt-4 space-y-3 text-sm">
-                  <div className="flex justify-between gap-4">
+                  <div className="flex flex-col gap-0.5 sm:flex-row sm:justify-between sm:gap-4">
                     <dt className="text-zinc-500 dark:text-zinc-400">Starts</dt>
-                    <dd className="font-medium text-zinc-900 dark:text-white">{formatDhaka(contest.startAt)}</dd>
+                    <dd className="font-medium text-zinc-900 dark:text-white sm:text-right">{formatDhaka(contest.startAt)}</dd>
                   </div>
-                  <div className="flex justify-between gap-4">
+                  <div className="flex flex-col gap-0.5 sm:flex-row sm:justify-between sm:gap-4">
                     <dt className="text-zinc-500 dark:text-zinc-400">Ends</dt>
-                    <dd className="font-medium text-zinc-900 dark:text-white">{formatDhaka(contest.endAt)}</dd>
+                    <dd className="font-medium text-zinc-900 dark:text-white sm:text-right">{formatDhaka(contest.endAt)}</dd>
                   </div>
-                  <div className="flex justify-between gap-4">
+                  <div className="flex flex-col gap-0.5 sm:flex-row sm:justify-between sm:gap-4">
                     <dt className="text-zinc-500 dark:text-zinc-400">Duration</dt>
-                    <dd className="font-medium text-zinc-900 dark:text-white">{contest.durationMinutes} minutes</dd>
+                    <dd className="font-medium text-zinc-900 dark:text-white sm:text-right">{contest.durationMinutes} minutes</dd>
                   </div>
-                  <div className="flex justify-between gap-4">
+                  <div className="flex flex-col gap-0.5 sm:flex-row sm:justify-between sm:gap-4">
                     <dt className="text-zinc-500 dark:text-zinc-400">Registration deadline</dt>
-                    <dd className="font-medium text-zinc-900 dark:text-white">
+                    <dd className="font-medium text-zinc-900 dark:text-white sm:text-right">
                       {contest.registrationDeadline ? formatDhaka(contest.registrationDeadline) : 'None — open until the contest ends'}
                     </dd>
                   </div>
-                  <div className="flex justify-between gap-4">
+                  <div className="flex flex-col gap-0.5 sm:flex-row sm:justify-between sm:gap-4">
                     <dt className="text-zinc-500 dark:text-zinc-400">Visibility</dt>
-                    <dd className="font-medium text-zinc-900 dark:text-white">
+                    <dd className="font-medium text-zinc-900 dark:text-white sm:text-right">
                       {contest.visibility === 'private' ? 'Private (invitation link)' : 'Public'}
                     </dd>
                   </div>
-                  <div className="flex justify-between gap-4">
+                  <div className="flex flex-col gap-0.5 sm:flex-row sm:justify-between sm:gap-4">
                     <dt className="text-zinc-500 dark:text-zinc-400">Access code</dt>
-                    <dd className="font-medium text-zinc-900 dark:text-white">
-                      {contest.accessCodeHash ? 'Set (hash stored only)' : 'Not set'}
+                    <dd className="font-medium text-zinc-900 dark:text-white sm:text-right">
+                      {contest.requiresAccessCode || contest.accessCodeHash
+                        ? 'Set (stored server-side only)'
+                        : 'Not set'}
                     </dd>
                   </div>
-                  <div className="flex justify-between gap-4">
+                  <div className="flex flex-col gap-0.5 sm:flex-row sm:justify-between sm:gap-4">
                     <dt className="text-zinc-500 dark:text-zinc-400">Password</dt>
-                    <dd className="font-medium text-zinc-900 dark:text-white">
-                      {contest.passwordHash ? 'Set (hash stored only)' : 'Not set'}
+                    <dd className="font-medium text-zinc-900 dark:text-white sm:text-right">
+                      {contest.requiresPassword || contest.passwordHash
+                        ? 'Set (stored server-side only)'
+                        : 'Not set'}
                     </dd>
                   </div>
-                  <div className="flex justify-between gap-4">
+                  <div className="flex flex-col gap-0.5 sm:flex-row sm:justify-between sm:gap-4">
                     <dt className="text-zinc-500 dark:text-zinc-400">Scoring</dt>
-                    <dd className="font-medium text-zinc-900 dark:text-white">
+                    <dd className="font-medium text-zinc-900 dark:text-white sm:text-right">
                       {contest.scoring?.type === 'points' ? 'Points' : 'ICPC (solved, then penalty)'}
                     </dd>
                   </div>
                   {contest.rules?.trim() && (
-                    <div className="flex justify-between gap-4">
+                    <div className="flex flex-col gap-0.5 sm:flex-row sm:justify-between sm:gap-4">
                       <dt className="text-zinc-500 dark:text-zinc-400">Rules</dt>
-                      <dd className="max-w-md whitespace-pre-wrap text-right font-medium text-zinc-900 dark:text-white">
+                      <dd className="max-w-md break-words whitespace-pre-wrap font-medium text-zinc-900 dark:text-white sm:text-right">
                         {contest.rules}
                       </dd>
                     </div>
@@ -686,7 +701,7 @@ export function AdminContestPage() {
                 </div>
                 {contest.visibility === 'private' && (
                   <div className="mt-3">
-                    {contest.accessCodeHash ? (
+                    {contest.requiresAccessCode || contest.accessCodeHash ? (
                       <p className="text-sm text-zinc-500 dark:text-zinc-400">
                         An access code is set. The code itself is not stored and
                         cannot be shown again — generate a new one if it is lost.
@@ -698,7 +713,9 @@ export function AdminContestPage() {
                       </p>
                     )}
                     <Button variant="outline" size="sm" className="mt-2" onClick={handleRegenerateCode}>
-                      {contest.accessCodeHash ? 'Generate a new access code' : 'Generate an access code'}
+                      {contest.requiresAccessCode || contest.accessCodeHash
+                        ? 'Generate a new access code'
+                        : 'Generate an access code'}
                     </Button>
                   </div>
                 )}
@@ -845,6 +862,8 @@ export function AdminContestPage() {
                             ),
                           )
                           snapshot.docs.forEach((d) => batch.delete(d.ref))
+                          batch.delete(doc(db, 'contestSecrets', contest.id))
+                          batch.delete(doc(db, 'contestStandings', contest.id))
                           batch.delete(doc(db, 'contests', contest.id))
                           await batch.commit()
                           navigate('/admin')
@@ -920,9 +939,49 @@ export function AdminContestPage() {
             {/* Right column: leaderboard + submissions monitor */}
             <div className="space-y-6 lg:col-span-2">
               <section className="rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900">
-                <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">
-                  Leaderboard (live)
-                </h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">
+                    Leaderboard (live)
+                  </h2>
+                  <div className="flex flex-wrap gap-1.5">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() =>
+                        exportStandingsPdf({
+                          contest,
+                          rows: leaderboard,
+                          statusLabel:
+                            displayStatus === 'ended'
+                              ? 'Final standings'
+                              : displayStatus === 'running'
+                                ? 'Live standings'
+                                : 'Upcoming',
+                        })
+                      }
+                    >
+                      Download PDF
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() =>
+                        exportStandingsPng({
+                          contest,
+                          rows: leaderboard,
+                          statusLabel:
+                            displayStatus === 'ended'
+                              ? 'Final standings'
+                              : displayStatus === 'running'
+                                ? 'Live standings'
+                                : 'Upcoming',
+                        })
+                      }
+                    >
+                      Download PNG
+                    </Button>
+                  </div>
+                </div>
                 <StandingsTable
                   rows={leaderboard}
                   problems={contest.contestProblems}
@@ -982,13 +1041,13 @@ export function AdminContestPage() {
               <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">
                 Participants ({countUniqueParticipants(participants)})
               </h2>
-              <div className="flex flex-wrap gap-2">
+              <div className="flex w-full flex-wrap gap-2 sm:w-auto">
                 <input
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Search by name or email…"
                   aria-label="Search participants"
-                  className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-500 focus:outline-none focus:ring-2 focus:ring-zinc-200 dark:border-zinc-700 dark:bg-zinc-950 dark:text-white dark:focus:ring-zinc-700"
+                  className="w-full min-w-0 flex-1 rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-500 focus:outline-none focus:ring-2 focus:ring-zinc-200 dark:border-zinc-700 dark:bg-zinc-950 dark:text-white dark:focus:ring-zinc-700 sm:w-auto sm:flex-initial"
                 />
                 <Button variant="secondary" size="sm" onClick={handleExportCsv} disabled={exporting || participants.length === 0}>
                   {exporting ? 'Exporting…' : 'Download CSV'}

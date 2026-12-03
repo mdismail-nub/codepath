@@ -81,7 +81,9 @@ const app = initializeApp({
   appId: process.env.VITE_FIREBASE_APP_ID,
 })
 const auth = getAuth(app)
-const db = getFirestore(app)
+const rawDatabaseId = process.env.VITE_FIREBASE_DATABASE_ID?.trim() ?? ''
+const databaseId = rawDatabaseId && rawDatabaseId !== '(default)' ? rawDatabaseId : ''
+const db = databaseId ? getFirestore(app, databaseId) : getFirestore(app)
 
 let passed = 0
 let failed = 0

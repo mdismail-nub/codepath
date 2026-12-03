@@ -173,7 +173,7 @@ export function AdminDashboard() {
                 ) : (
                   <ul className="mt-4 divide-y divide-zinc-200 rounded-xl border border-zinc-200 bg-white dark:divide-zinc-800 dark:border-zinc-800 dark:bg-zinc-900">
                     {recent.map((submission) => (
-                      <li key={submission.id} className="flex items-center justify-between gap-4 px-5 py-3.5">
+                      <li key={submission.id} className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 sm:gap-4">
                         <div className="min-w-0">
                           <p className="truncate text-sm font-medium text-zinc-900 dark:text-white">
                             {submission.problemTitle}

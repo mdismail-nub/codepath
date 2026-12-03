@@ -179,11 +179,12 @@ export interface Contest {
   registrationDeadline: Timestamp | null
   /** Optional banner image URL (external link only — no Storage upload). */
   bannerUrl?: string
-  /** SHA-256 hash of the optional private-contest access code. The
-   *  plaintext code is never stored. Null when no code is set. */
+  /** Legacy hash fields; server-enforced contests store hashes only in
+   *  admin-only contestSecrets/{contestId} and set boolean flags here. */
   accessCodeHash?: string | null
-  /** SHA-256 hash of the optional contest password. Never stored plaintext. */
   passwordHash?: string | null
+  requiresAccessCode?: boolean
+  requiresPassword?: boolean
   /** Problems with contest-specific letter/points/order/availability. */
   contestProblems: ContestProblemEntry[]
   /** Scoring configuration (Prompt 5). Absent on old documents → ICPC

@@ -126,6 +126,7 @@ service cloud.firestore {
           'durationMinutes', 'problemIds', 'contestProblems',
           'lifecycle', 'visibility', 'registrationDeadline',
           'bannerUrl', 'accessCodeHash', 'passwordHash',
+          'requiresAccessCode', 'requiresPassword',
           'scoring', 'rules', 'isDemo', 'createdAt'
         ])
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
@@ -143,10 +144,27 @@ service cloud.firestore {
         && (!('bannerUrl' in data) || data.bannerUrl == null || (data.bannerUrl is string && data.bannerUrl.size() <= 2048 && data.bannerUrl.matches('^https?://.+')))
         && (!('accessCodeHash' in data) || data.accessCodeHash == null || (data.accessCodeHash is string && data.accessCodeHash.size() <= 128))
         && (!('passwordHash' in data) || data.passwordHash == null || (data.passwordHash is string && data.passwordHash.size() <= 128))
+        && (!('requiresAccessCode' in data) || data.requiresAccessCode == null || data.requiresAccessCode is bool)
+        && (!('requiresPassword' in data) || data.requiresPassword == null || data.requiresPassword is bool)
         && (!('scoring' in data) || data.scoring == null || data.scoring is map)
         && (!('rules' in data) || data.rules == null || (data.rules is string && data.rules.size() <= 20000))
         && (!('isDemo' in data) || data.isDemo is bool)
         && (!('createdAt' in data) || data.createdAt == null || data.createdAt is timestamp);
+    }
+
+    function isValidContestSecrets(data) {
+      return data.keys().hasOnly(['accessCodeHash', 'passwordHash', 'updatedAt'])
+        && (!('accessCodeHash' in data) || data.accessCodeHash == null || (data.accessCodeHash is string && data.accessCodeHash.size() <= 128))
+        && (!('passwordHash' in data) || data.passwordHash == null || (data.passwordHash is string && data.passwordHash.size() <= 128))
+        && (!('updatedAt' in data) || data.updatedAt == null || data.updatedAt is timestamp);
+    }
+
+    function isValidJudgeRateLimit(data) {
+      return data.keys().hasAll(['count', 'windowStartMs', 'updatedAtMs'])
+        && data.keys().hasOnly(['count', 'windowStartMs', 'updatedAtMs'])
+        && data.count is number && data.count >= 0 && data.count <= 10000
+        && data.windowStartMs is number && data.windowStartMs >= 0
+        && data.updatedAtMs is number && data.updatedAtMs >= 0;
     }
 
     function isValidContestParticipant(data) {
@@ -157,6 +175,15 @@ service cloud.firestore {
         && data.userId == request.auth.uid
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
         && data.joinedAt == request.time;
+    }
+
+    function isValidContestParticipantAdmin(data) {
+      return data.keys().hasAll(['contestId', 'userId', 'displayName', 'joinedAt'])
+        && data.keys().hasOnly(['contestId', 'userId', 'displayName', 'joinedAt'])
+        && isValidId(data.contestId)
+        && isValidId(data.userId)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.joinedAt is timestamp;
     }
 
     function isValidContestStandings(data) {
@@ -244,6 +271,12 @@ service cloud.firestore {
     function isRegisteredParticipant(contestId) {
       let docId = contestId + '_' + request.auth.uid;
       return isSignedIn() && exists(/databases/$(database)/documents/contestParticipants/$(docId));
+    }
+
+    function contestHasNoPassword(contestId) {
+      let contest = get(/databases/$(database)/documents/contests/$(contestId)).data;
+      return contest.get('requiresPassword', false) == false
+        && contest.get('passwordHash', null) == null;
     }
 
     function contestJoinAllowed(contestId) {
@@ -335,8 +368,7 @@ service cloud.firestore {
         || (isSignedIn() && existing().lifecycle == 'published' && existing().visibility == 'private')
       );
       allow list: if isAdmin()
-        || (existing().lifecycle == 'published' && existing().visibility == 'public')
-        || (isSignedIn() && existing().lifecycle == 'published' && existing().visibility == 'private');
+        || (existing().lifecycle == 'published' && existing().visibility == 'public');
       allow create: if isValidId(contestId)
         && isAdmin()
         && isValidContest(incoming())
@@ -346,6 +378,25 @@ service cloud.firestore {
         && isValidContest(incoming())
         && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt);
       allow delete: if isValidId(contestId) && isAdmin();
+    }
+
+    // --- Contest Secrets (Admin / Server-only Access Hashes) ---------------
+    match /contestSecrets/{contestId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isValidId(contestId)
+        && isAdmin()
+        && isValidContestSecrets(incoming())
+        && exists(/databases/$(database)/documents/contests/$(contestId));
+      allow delete: if isValidId(contestId) && isAdmin();
+    }
+
+    // --- Judge Shared Rate Limit Buckets (Service Admin Only) --------------
+    match /judgeRateLimits/{limitId} {
+      allow get, list: if isAdmin();
+      allow create, update: if isValidId(limitId)
+        && isAdmin()
+        && isValidJudgeRateLimit(incoming());
+      allow delete: if isValidId(limitId) && isAdmin();
     }
 
     // --- Contest Participation ---------------------------------------------
@@ -363,11 +414,18 @@ service cloud.firestore {
         || (isSignedIn() && existing().userId == request.auth.uid)
         || isPublicContest(existing().contestId)
         || (isSignedIn() && isPublishedContest(existing().contestId) && isRegisteredParticipant(existing().contestId));
-      allow create: if isSignedIn()
-        && isValidId(docId)
-        && isValidContestParticipant(incoming())
-        && docId == (incoming().contestId + '_' + request.auth.uid)
-        && contestJoinAllowed(incoming().contestId);
+      allow create: if isValidId(docId) && (
+        (isAdmin()
+          && isValidContestParticipantAdmin(incoming())
+          && docId == (incoming().contestId + '_' + incoming().userId)
+          && contestJoinAllowed(incoming().contestId))
+        || (isSignedIn()
+          && isValidContestParticipant(incoming())
+          && docId == (incoming().contestId + '_' + request.auth.uid)
+          && isPublicContest(incoming().contestId)
+          && contestJoinAllowed(incoming().contestId)
+          && contestHasNoPassword(incoming().contestId))
+      );
       allow update: if isValidId(docId)
         && isAdmin()
         && incoming().contestId == existing().contestId
@@ -408,6 +466,9 @@ service cloud.firestore {
         && isValidSubmissionAdminUpdate(incoming())
         && incoming().userId == existing().userId
         && incoming().problemId == existing().problemId
+        && incoming().code == existing().code
+        && incoming().language == existing().language
+        && (!('languageKey' in existing()) || incoming().languageKey == existing().languageKey)
         && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt);
       allow delete: if isValidId(submissionId) && isAdmin();
     }

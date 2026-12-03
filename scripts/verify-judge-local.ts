@@ -26,15 +26,20 @@
  * scripts/verify-judge.mjs -- <deployed base URL> for that check.
  */
 import { createSign, generateKeyPairSync, type KeyObject } from 'node:crypto'
+import { createServer } from 'node:http'
 import {
   buildStandingsRows,
   buildSubmitPayload,
+  handleJudgeRequest,
   judge0ToVerdict,
   LANGUAGES,
   outputsMatch,
+  resolveServerFirebaseConfig,
   runOneCaseJudge0,
   validateContestSubmission,
+  validateSubmissionBinding,
   verifyJwtWithJwks,
+  type JudgeHandlerDeps,
 } from '../api/judge/run.ts'
 
 const JUDGE0_URL = 'https://ce.judge0.com'
@@ -420,17 +425,15 @@ function testSubmitPayloadShape() {
     passedCases: 0,
     totalCases: 2,
     score: 0,
-    compileOutput: '',
-    stderr: '',
     caseResults: [
       {
         verdict: 'wrong-answer',
         timeMs: 42,
         memoryKb: 5120,
-        // A case whose stdout would leak the hidden input's answer if copied.
+        // A case whose stdout/stderr/compileOutput would leak secrets if copied.
         stdout: `program printed the answer for hidden input ${hiddenInput}: ${hiddenOutput}`,
-        stderr: '',
-        compileOutput: '',
+        stderr: `leaked stderr ${hiddenInput}`,
+        compileOutput: `leaked compile ${hiddenOutput}`,
       },
       {
         verdict: 'accepted',
@@ -445,9 +448,13 @@ function testSubmitPayloadShape() {
   const raw = JSON.stringify(payload)
   check('submit payload: no hidden input string', !raw.includes(hiddenInput))
   check('submit payload: no hidden output string', !raw.includes(hiddenOutput))
+  check('submit payload: no top-level stdout/stderr/compileOutput', !('stdout' in payload) && !('stderr' in payload) && !('compileOutput' in payload))
   check(
-    'submit payload: per-case entries have no stdout field',
-    !('stdout' in (payload.cases as Array<Record<string, unknown>>)[0]),
+    'submit payload: per-case entries have no stdout/stderr/compileOutput field',
+    (() => {
+      const c = (payload.cases as Array<Record<string, unknown>>)[0]
+      return !('stdout' in c) && !('stderr' in c) && !('compileOutput' in c)
+    })(),
   )
   check(
     'submit payload: per-case entries have no expected_output field',
@@ -459,6 +466,441 @@ function testSubmitPayloadShape() {
       (payload as Record<string, unknown>).score === 0 &&
       (payload as Record<string, unknown>).passedCases === 0,
   )
+}
+
+function testServerConfigResolution() {
+  console.log('--- Priority 0 server config resolution ---')
+  const bundled = {
+    projectId: 'gen-lang-client-0370921259',
+    apiKey: 'sandbox-key',
+    firestoreDatabaseId: 'ai-studio-codepath-95ef7782-3fe5-4718-a358-9eeeee3249eb',
+  }
+  const prodDefault = resolveServerFirebaseConfig(
+    { VITE_FIREBASE_PROJECT_ID: 'codepath-3c65b', VITE_FIREBASE_API_KEY: 'prod-key' },
+    bundled,
+  )
+  check(
+    'server config: overriding projectId without DB targets (default), not sandbox DB',
+    prodDefault.projectId === 'codepath-3c65b' &&
+      prodDefault.apiKey === 'prod-key' &&
+      prodDefault.databaseId === '(default)',
+    JSON.stringify(prodDefault),
+  )
+  const sandboxFallback = resolveServerFirebaseConfig({}, bundled)
+  check(
+    'server config: empty env uses bundled sandbox config',
+    sandboxFallback.projectId === bundled.projectId &&
+      sandboxFallback.databaseId === bundled.firestoreDatabaseId,
+    JSON.stringify(sandboxFallback),
+  )
+  const explicitOverride = resolveServerFirebaseConfig(
+    {
+      VITE_FIREBASE_PROJECT_ID: 'codepath-3c65b',
+      VITE_FIREBASE_API_KEY: 'prod-key',
+      VITE_FIREBASE_DATABASE_ID: 'custom-db',
+    },
+    bundled,
+  )
+  check(
+    'server config: explicit VITE_FIREBASE_DATABASE_ID is honored',
+    explicitOverride.databaseId === 'custom-db',
+  )
+}
+
+function fsDoc(fields: Record<string, unknown>, updateTime = '2026-12-03T00:00:00Z') {
+  const encode = (v: unknown): Record<string, unknown> => {
+    if (v === null || v === undefined) return { nullValue: null }
+    if (typeof v === 'string') return { stringValue: v }
+    if (typeof v === 'number') return { integerValue: String(v) }
+    if (typeof v === 'boolean') return { booleanValue: v }
+    if (Array.isArray(v)) return { arrayValue: { values: v.map(encode) } }
+    if (typeof v === 'object') {
+      const f: Record<string, unknown> = {}
+      for (const [k, val] of Object.entries(v as Record<string, unknown>)) f[k] = encode(val)
+      return { mapValue: { fields: f } }
+    }
+    return { stringValue: String(v) }
+  }
+  const encodedFields: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(fields)) encodedFields[k] = encode(v)
+  return { updateTime, fields: encodedFields }
+}
+
+function createMockRes() {
+  const out: { statusCode: number; headers: Record<string, string>; body: Record<string, unknown> } = {
+    statusCode: 0,
+    headers: {},
+    body: {},
+  }
+  const res = {
+    setHeader(name: string, val: string) {
+      out.headers[name] = val
+    },
+    status(code: number) {
+      out.statusCode = code
+      return {
+        json(payload: Record<string, unknown>) {
+          out.body = payload
+        },
+      }
+    },
+  }
+  return { res, out }
+}
+
+async function testJudgeSecurityEndToEnd() {
+  console.log('--- Priority 1A judge handler security & reliability ---')
+  const baseSource = 'print(input())'
+  const baseSubmission = {
+    userId: 'user-1',
+    problemId: 'prob-1',
+    languageKey: 'python3',
+    language: 'Python 3',
+    code: baseSource,
+    status: 'pending',
+  }
+  const baseProblem = {
+    status: 'published',
+    timeLimitMs: 1000,
+    memoryLimitMb: 256,
+    points: 100,
+    sampleTestCases: [{ input: '1 2', output: '3' }],
+  }
+
+  function makeDeps(overrides: Partial<JudgeHandlerDeps> = {}): Partial<JudgeHandlerDeps> {
+    return {
+      now: () => 1_700_000_000_000,
+      getConfig: () => ({
+        projectId: 'codepath-3c65b',
+        apiKey: 'fake-key',
+        databaseId: '(default)',
+        judgeEmail: 'judge@example.com',
+        judgePassword: 'pw',
+        judge0Url: 'http://127.0.0.1:0',
+        judge0Key: undefined,
+      }),
+      verifyCallerToken: async () => 'user-1',
+      checkRateLimit: async () => false,
+      getServiceToken: async () => 'service-tok',
+      firestoreGet: async (_p, _t, path) => {
+        if (path === 'problems/prob-1') return fsDoc(baseProblem)
+        if (path === 'submissions/sub-1') return fsDoc(baseSubmission, 'ts-v1')
+        throw Object.assign(new Error('not found'), { status: 404 })
+      },
+      firestoreList: async () => [
+        { input: 'SECRET_INPUT_ALPHA', output: 'SECRET_OUTPUT_ALPHA' },
+        { input: 'SECRET_INPUT_BETA', output: 'SECRET_OUTPUT_BETA' },
+      ],
+      firestorePatchDocument: async () => undefined,
+      runOneCase: async () => ({
+        verdict: 'accepted',
+        timeMs: 10,
+        memoryKb: 1024,
+        stdout: 'ok',
+        stderr: '',
+        compileOutput: '',
+      }),
+      refreshContestStandings: async () => undefined,
+      ...overrides,
+    }
+  }
+
+  // 1. Regression: code echoing hidden input to stderr/stdout/compileOutput must NOT leak
+  {
+    const patches: Array<{ path: string; fields: Record<string, unknown> }> = []
+    const { res, out } = createMockRes()
+    await handleJudgeRequest(
+      {
+        method: 'POST',
+        body: {
+          problemId: 'prob-1',
+          languageKey: 'python3',
+          source: baseSource,
+          mode: 'submit',
+          submissionId: 'sub-1',
+          idToken: 'tok',
+        },
+      },
+      res,
+      makeDeps({
+        firestorePatchDocument: async (_p, _t, path, fields) => {
+          patches.push({ path, fields })
+        },
+        runOneCase: async (_u, _k, _s, _l, tc) => ({
+          verdict: 'wrong-answer',
+          timeMs: 12,
+          memoryKb: 2048,
+          stdout: `STDOUT:${tc.input}`,
+          stderr: `STDERR:${tc.input}`,
+          compileOutput: `COMPILE:${tc.output}`,
+        }),
+      }),
+    )
+    const respJson = JSON.stringify(out.body)
+    const patchJson = JSON.stringify(patches)
+    check(
+      'judge: submit strips stdout/stderr/compileOutput from response & DB patch',
+      out.statusCode === 200 &&
+        !respJson.includes('SECRET_INPUT') &&
+        !respJson.includes('SECRET_OUTPUT') &&
+        !respJson.includes('STDERR:') &&
+        !respJson.includes('COMPILE:') &&
+        !patchJson.includes('SECRET_INPUT') &&
+        !patchJson.includes('STDERR:') &&
+        !patchJson.includes('COMPILE:'),
+      `status=${out.statusCode}`,
+    )
+  }
+
+  // 2. Source code binding mismatch -> 409 before loading hidden cases or Judge0
+  {
+    let listCalled = false
+    let runCalled = false
+    const { res, out } = createMockRes()
+    await handleJudgeRequest(
+      {
+        method: 'POST',
+        body: {
+          problemId: 'prob-1',
+          languageKey: 'python3',
+          source: 'print("tampered")',
+          mode: 'submit',
+          submissionId: 'sub-1',
+          idToken: 'tok',
+        },
+      },
+      res,
+      makeDeps({
+        firestoreList: async () => {
+          listCalled = true
+          return []
+        },
+        runOneCase: async () => {
+          runCalled = true
+          throw new Error('should not execute')
+        },
+      }),
+    )
+    check(
+      'judge binding: mismatched source returns 409 without Judge0 or hidden-test read',
+      out.statusCode === 409 && !listCalled && !runCalled,
+      `status=${out.statusCode}`,
+    )
+  }
+
+  // 3. Language binding mismatch -> 409
+  {
+    let runCalled = false
+    const { res, out } = createMockRes()
+    await handleJudgeRequest(
+      {
+        method: 'POST',
+        body: {
+          problemId: 'prob-1',
+          languageKey: 'cpp17',
+          source: baseSource,
+          mode: 'submit',
+          submissionId: 'sub-1',
+          idToken: 'tok',
+        },
+      },
+      res,
+      makeDeps({
+        runOneCase: async () => {
+          runCalled = true
+          throw new Error('should not execute')
+        },
+      }),
+    )
+    check(
+      'judge binding: mismatched languageKey returns 409 without running Judge0',
+      out.statusCode === 409 && !runCalled,
+      `status=${out.statusCode}`,
+    )
+    check(
+      'validateSubmissionBinding: legacy doc without languageKey checks display name',
+      validateSubmissionBinding({
+        submission: {
+          userId: 'u1',
+          problemId: 'p1',
+          status: 'pending',
+          code: 'x',
+          language: 'Python 3',
+        },
+        uid: 'u1',
+        problemId: 'p1',
+        language: LANGUAGES.find((l) => l.key === 'cpp17')!,
+        source: 'x',
+      })?.status === 409,
+    )
+  }
+
+  // 4. Atomic claim / replay race: precondition failure returns 409; non-pending returns 409
+  {
+    let listCalled = false
+    let runCalled = false
+    let seenPrecondition: unknown = null
+    const { res, out } = createMockRes()
+    await handleJudgeRequest(
+      {
+        method: 'POST',
+        body: {
+          problemId: 'prob-1',
+          languageKey: 'python3',
+          source: baseSource,
+          mode: 'submit',
+          submissionId: 'sub-1',
+          idToken: 'tok',
+        },
+      },
+      res,
+      makeDeps({
+        firestorePatchDocument: async (_p, _t, _path, _f, _d, pre) => {
+          seenPrecondition = pre
+          throw Object.assign(new Error('ALREADY_EXISTS / FAILED_PRECONDITION'), { status: 409 })
+        },
+        firestoreList: async () => {
+          listCalled = true
+          return []
+        },
+        runOneCase: async () => {
+          runCalled = true
+          throw new Error('should not execute')
+        },
+      }),
+    )
+    check(
+      'judge claim race: updateTime precondition sent & conflict returns 409 without execution',
+      out.statusCode === 409 &&
+        (seenPrecondition as { updateTime?: string })?.updateTime === 'ts-v1' &&
+        !listCalled &&
+        !runCalled,
+      `status=${out.statusCode}`,
+    )
+  }
+
+  // 5. Partial Judge0 failure on case 2 -> 502 and submission marked internal-error
+  {
+    const patches: Array<Record<string, unknown>> = []
+    let callIdx = 0
+    const { res, out } = createMockRes()
+    await handleJudgeRequest(
+      {
+        method: 'POST',
+        body: {
+          problemId: 'prob-1',
+          languageKey: 'python3',
+          source: baseSource,
+          mode: 'submit',
+          submissionId: 'sub-1',
+          idToken: 'tok',
+        },
+      },
+      res,
+      makeDeps({
+        firestorePatchDocument: async (_p, _t, _path, fields) => {
+          patches.push(fields)
+        },
+        runOneCase: async () => {
+          callIdx += 1
+          if (callIdx === 1) {
+            return {
+              verdict: 'accepted',
+              timeMs: 10,
+              memoryKb: 1024,
+              stdout: '',
+              stderr: '',
+              compileOutput: '',
+            }
+          }
+          throw new Error('Judge0 upstream 503')
+        },
+      }),
+    )
+    const lastPatch = patches[patches.length - 1]
+    check(
+      'judge failure: case 2 outage returns 502 and marks submission internal-error',
+      out.statusCode === 502 && lastPatch?.status === 'internal-error',
+      `status=${out.statusCode} final=${String(lastPatch?.status)}`,
+    )
+  }
+
+  // 6. Rate limit enforcement -> 429
+  {
+    const { res, out } = createMockRes()
+    await handleJudgeRequest(
+      {
+        method: 'POST',
+        body: {
+          problemId: 'prob-1',
+          languageKey: 'python3',
+          source: baseSource,
+          mode: 'run',
+          idToken: 'tok',
+        },
+      },
+      res,
+      makeDeps({
+        checkRateLimit: async () => true,
+      }),
+    )
+    check('judge rate limit: returns 429 when limit exceeded', out.statusCode === 429)
+  }
+
+  // 7. Judge0 transient 502 retry (local HTTP server, zero external calls)
+  {
+    let postCount = 0
+    const server = createServer((req, res) => {
+      if (req.method === 'POST' && req.url?.startsWith('/submissions')) {
+        postCount += 1
+        if (postCount === 1) {
+          res.writeHead(502, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'bad gateway' }))
+          return
+        }
+        res.writeHead(201, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ token: 'tok-retry-1' }))
+        return
+      }
+      if (req.method === 'GET' && req.url?.startsWith('/submissions/tok-retry-1')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            token: 'tok-retry-1',
+            status: { id: 3, description: 'Accepted' },
+            stdout: Buffer.from('0 1\n').toString('base64'),
+            stderr: null,
+            compile_output: null,
+            time: '0.02',
+            memory: 2048,
+          }),
+        )
+        return
+      }
+      res.writeHead(404).end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    const addr = server.address() as { port: number }
+    try {
+      const py = LANGUAGES.find((l) => l.key === 'python3')!
+      const result = await runOneCaseJudge0(
+        `http://127.0.0.1:${addr.port}`,
+        undefined,
+        'print("0 1")',
+        py,
+        SAMPLE,
+        1000,
+        256,
+      )
+      check(
+        'judge0 retry: recovers from transient 502 and returns accepted',
+        postCount === 2 && result.verdict === 'accepted',
+        `posts=${postCount} verdict=${result.verdict}`,
+      )
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  }
 }
 
 function testContestStandings() {
@@ -587,6 +1029,8 @@ async function main() {
   testOfflineVerifier()
   testVerdictMapping()
   testSubmitPayloadShape()
+  testServerConfigResolution()
+  await testJudgeSecurityEndToEnd()
   testContestStandings()
   await testJudge0()
 

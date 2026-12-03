@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { Button } from '../components/Button'
 import { ConfigNotice } from '../components/ConfigNotice'
 import { friendlyAuthError, useAuth } from '../contexts/AuthContext'
@@ -8,6 +8,7 @@ import { isFirebaseConfigured } from '../lib/firebase'
 export function RegisterPage() {
   const { signUp, signInWithGoogle } = useAuth()
   const navigate = useNavigate()
+  const location = useLocation()
   const [displayName, setDisplayName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -16,6 +17,11 @@ export function RegisterPage() {
   const [submitting, setSubmitting] = useState(false)
   const [googleBusy, setGoogleBusy] = useState(false)
 
+  const rawFrom = (location.state as { from?: string } | null)?.from
+  const from =
+    typeof rawFrom === 'string' && rawFrom.startsWith('/') && !rawFrom.startsWith('//')
+      ? rawFrom
+      : '/dashboard'
   const busy = submitting || googleBusy || !isFirebaseConfigured
 
   const handleGoogleSignIn = async () => {
@@ -23,7 +29,7 @@ export function RegisterPage() {
     setGoogleBusy(true)
     try {
       await signInWithGoogle()
-      navigate('/dashboard', { replace: true })
+      navigate(from, { replace: true })
     } catch (err) {
       setError(friendlyAuthError(err))
     } finally {
@@ -49,7 +55,7 @@ export function RegisterPage() {
     setSubmitting(true)
     try {
       await signUp(email.trim(), password, displayName.trim())
-      navigate('/dashboard', { replace: true })
+      navigate(from, { replace: true })
     } catch (err) {
       setError(friendlyAuthError(err))
     } finally {
@@ -186,7 +192,11 @@ export function RegisterPage() {
 
       <p className="mt-6 text-center text-sm text-zinc-500 dark:text-zinc-400">
         Already have an account?{' '}
-        <Link to="/login" className="font-medium text-zinc-900 underline-offset-4 hover:underline dark:text-white">
+        <Link
+          to="/login"
+          state={location.state}
+          className="font-medium text-zinc-900 underline-offset-4 hover:underline dark:text-white"
+        >
           Log in
         </Link>
       </p>

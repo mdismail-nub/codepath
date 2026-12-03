@@ -8,22 +8,22 @@ Judge0 behind a Vercel serverless function.
 ## Features
 
 - Landing page with live platform statistics, upcoming contests, and featured problems
-- Real Firebase email/password authentication (no fake auth)
+- Real Firebase email/password and Google authentication (`src/contexts/AuthContext.tsx`)
 - Roles stored in Firestore (`users/{uid}.role`): `participant` (default) and `admin`
 - Role-based route guards — participants can never reach `/admin`
-- Participant dashboard with live stats from Firestore (solved, submissions, acceptance rate)
+- Participant dashboard with live stats and a Recent Submissions widget (status, language, timestamp of the last 5 submissions)
 - Problem library with search, difficulty, and topic filters
-- Contest listing and detail pages with a working join button
-- Dedicated contestant workspace (`/contests/:id/workspace`): problem sidebar with per-problem status (Not attempted / Attempted / Accepted), full problem statement, Monaco editor with Run/Submit, live countdown from the server clock, live ICPC standings, and a My submissions tab — read-only for admins and after the contest ends
+- Contest listing and detail pages with server-verified join (`POST /api/contests/join`)
+- Dedicated contestant workspace (`/contests/:id/workspace`): problem sidebar with per-problem status (Not attempted / Attempted / Accepted), full problem statement, Monaco editor with Run/Submit, live countdown from the server clock, live ICPC standings, PDF/PNG standings export, and a My submissions tab — read-only for admins and after the contest ends
 - Live ICPC standings computed server-side by the judge function after every judged contest submission (`contestStandings/{contestId}`), with per-contest scoring configuration (ICPC with 20 penalty minutes per wrong submission, compilation errors excluded by default; or points mode)
-- Complete contest management: multi-step creation wizard (details, schedule in Asia/Dhaka, problems, access), problem assignment with letters/points/order/unlock times, draft/publish/cancel/start/end controls with confirmations, per-contest admin dashboard with live leaderboard and submissions monitor, participant management (search, details, remove, CSV export), and invitation links with optional access codes (hash-only storage)
-- Private contests: hidden from the public list, locked behind an access code or password until unlocked; registration deadlines and duplicate-join prevention
-- Problem detail pages with full statement, sample test cases, limits, and a Monaco code editor with Run (samples) and Submit (hidden suite) — real verdicts from the judge
-- Real online judge: C++17, Python 3, Java 17, executed sandboxed by Judge0 via a Vercel serverless function; verdicts Accepted / Wrong Answer / Time Limit Exceeded / Memory Limit Exceeded / Compilation Error / Runtime Error
+- Complete contest management: multi-step creation wizard (details, schedule in Asia/Dhaka, problems, access), problem assignment with letters/points/order/unlock times, draft/publish/cancel/start/end controls with confirmations, per-contest admin dashboard with live leaderboard (CSV + PDF/PNG export) and submissions monitor, participant management, and invitation links
+- Private contests: hidden from non-admin listings, gated behind server-side access-code/password verification (`POST /api/contests/join` + admin-only `contestSecrets/{contestId}`), registration deadlines, and duplicate-join prevention
+- Problem detail pages with full statement, sample test cases, limits, and a Monaco code editor with Run (samples) and Submit (hidden suite) — real verdicts from the judge without leaking hidden test cases or runtime stdout/stderr on submit
+- Real online judge: C++17, Python 3, Java 17, executed sandboxed by Judge0 via a serverless endpoint (`api/judge/run.ts`) with atomic claim locks, code/language binding, bounded concurrency, retries, and timeouts
 - Submission history page (`/submissions`) with verdict/problem filters and read-only source viewing
 - Complete problem management: admin create/edit/publish/unpublish/delete with sample + hidden test cases, file upload, and validation
 - Hidden test cases stored in an admin-only Firestore subcollection — participants can never read them, and the frontend never fetches them for non-admins
-- User profile with editable display name/bio and full submission history
+- User profile with editable display name/bio and full submission history + contest history
 - Admin dashboard with live counts, recent activity, and working create-problem / create-contest forms
 - Light and dark themes with a toggle, fully responsive layout
 
@@ -77,14 +77,14 @@ firebase deploy --only firestore:rules
 
 The rules enforce:
 
-- Users can create only their own profile document, and only with `role: "participant"`.
-- Users can update their own profile but never change their own role.
+- Users can create only their own profile document, and only with `role: "participant"` (except the verified bootstrapped admin email).
+- Users can update their own profile (`displayName`, `bio`) without altering `role`, `email`, or `createdAt`.
 - Only admins can create/update/delete problems and contests.
 - Problems are publicly readable only when `status == "published"`; drafts and unpublished problems are admin-only.
-- Contests: drafts and cancelled contests are admin-only; published public contests are readable by anyone; published private contests are readable by signed-in users (invitation-link holders) and admins. The public list query filters on `lifecycle == "published"` and `visibility == "public"`, matching the rule. Documents written before Prompt 4 have no lifecycle/visibility fields and stay readable by anyone until the seed backfills them.
-- Contest participants can only join as themselves (`userId == auth.uid`), with the documented fields (contestId, displayName, email, joinedAt); only the owner or an admin can remove a registration.
+- Contests: drafts and cancelled contests are admin-only; published public contests are readable by anyone; published private contests allow signed-in document `get` (invitation link screen) while non-admin `list` of private contests is denied. Secret hashes live in admin-only `contestSecrets/{contestId}`.
+- Contest participants: open public contests without a password allow direct self-registration (`{contestId}_{uid}` without `email`); private or password-protected contests require server-side verification via `POST /api/contests/join`.
 - Hidden test cases live in `problems/{id}/hiddenTestCases` and are readable/writable by admins only.
-- Submissions can only be created by their owner, and only in the `pending` state.
+- Submissions can only be created by their owner in `pending` state, with `code`, `language`, and `languageKey` immutable after creation; only admins/judge service can write verdicts.
 
 ### Problem management
 
@@ -102,14 +102,14 @@ The rules enforce:
 - **Participant counts are always live, counted from real registrations.** Every count shown anywhere (public contest cards, landing page, participant dashboard, contest detail page, admin dashboard) comes from actual `contestParticipants` documents — via `fetchContestParticipantCounts` (server-side count queries) on the public surfaces and `countUniqueParticipants` (distinct `userId`s, so a duplicate row can never inflate the number) on the admin/detail pages. There is no stored counter field anywhere: the old seeded `participantCount` (e.g. Weekly #11: 132 with zero real registrations) is no longer written by the seed or the wizard and is not read by any code. The 4 live demo documents still carry the stale field in Firestore, but nothing reads it; it can be removed with a console field-delete if desired.
 - **Leaderboard rule** (used by the admin dashboard and the participant contest page): points = sum of the contest points for each distinct problem the participant has Accepted (only the first Accepted per problem counts, and only submissions inside the contest window count). Ties break by the earliest time of the last counted Accepted submission — whoever finished their last solved problem first ranks higher.
 - **Participant management** (admin contest dashboard): registered participants with search by name/email, per-participant details (profile, role, account age), removal with confirmation, and CSV download (name, email, joined time in Asia/Dhaka). Registration documents store **no email address** — emails live only in the user profile, so registration lists can be readable for public contests (which is what lets the public list show live counts to signed-out visitors) without exposing emails. Exports and search resolve the email from the profile; older documents that still carry an email keep working.
-- **Invitations**: every contest has a unique URL `/contests/{id}` and a copy-invitation-link button (clipboard with a fallback). Private contests can have an 8-character access code; the invitation link can carry it as `?code=XXXX` so opening the link pre-fills it. Participants opening a shared link log in or register and then join.
-- **Access codes & passwords**: only the **SHA-256 hash** is ever stored in Firestore (`accessCodeHash`, `passwordHash`). The plaintext code is shown to the admin exactly once, at creation or regeneration, and never written anywhere. Codes are case-insensitive; passwords are case-sensitive. A lost code can only be replaced by generating a new one.
-- **Participant contest page** (`/contests/:id`): banner, countdown to start/end, details in Asia/Dhaka, problems with letters/points/unlock states, join with correct states (log in to join, registered, registration closed after the deadline, contest ended), and standings. Duplicate joins are prevented (participant documents use the deterministic id `{contestId}_{userId}`).
+- **Server-side private contest verification** (`api/contests/join.ts`): SHA-256 hashes of access codes and contest passwords are stored exclusively in admin-only `contestSecrets/{contestId}`. `POST /api/contests/join` verifies the caller's Firebase ID token offline, validates contest registration status, checks credentials in constant time, and writes `contestParticipants/{contestId}_{uid}` without exposing `email`. Direct client registration for private or password-protected contests is denied by `firestore.rules`.
+- **Live standings & exports**: live server-computed `contestStandings/{contestId}` is visible to participants and admins, and can be exported from `/contests/:id`, `/contests/:id/workspace`, and `/admin/contests/:id` as **PDF** (multi-page table with CodePath header and Asia/Dhaka timestamp) or **PNG** (high-DPI image), omitting private user PII (`email`, internal `userId`). Admin participant CSV exports resolve emails from `users/{uid}` and escape spreadsheet formula triggers.
 
-### Contest management — honest limitations
+### Firebase project & database targeting
 
-- **The private-contest gate is enforced in the app UI, not on the server.** The access code / password is verified client-side by comparing SHA-256 hashes. A determined user with direct Firestore access could write a `contestParticipants` document for themselves, because the Firestore rule can only check `userId == auth.uid`, not the code. The code/password still keeps casual visitors out and the plaintext is never stored, but this is not server-side enforcement — do not present it as such. (Enforcing it server-side would need a Cloud Function or a custom claim; neither exists in this project yet.)
-- **Participants do not see the full live leaderboard.** Submissions are readable only by their owner or an admin (an existing protection, deliberately untouched), so the participant contest page cannot read other participants' submissions. It shows the participant list plus the viewer's own points, with a note explaining why. Admins see the full live leaderboard on the contest page and on the admin contest dashboard.
+- `VITE_FIREBASE_*` overrides `firebase-applet-config.json`.
+- When `VITE_FIREBASE_PROJECT_ID` is set to another Firebase project (such as production `codepath-3c65b`) without `VITE_FIREBASE_DATABASE_ID`, both client (`src/lib/firebaseConfig.ts`) and serverless endpoints (`api/judge/run.ts`, `api/contests/join.ts`) target the project's `(default)` database and never fall back to the sandbox named database in `firebase-applet-config.json`.
+- Set `VITE_FIREBASE_DATABASE_ID` explicitly only when targeting a custom non-default Firestore database.
 
 ### Prompt 4.1 — contest bug fixes (2026-12-03)
 
@@ -199,30 +199,24 @@ local verification results are in `VERIFICATION.md` under
 
 - **Editor** (`/problems/:id`): Monaco Editor with syntax highlighting, line numbers, formatting action, light/dark theme sync, and adjustable height (Small/Medium/Large). Language selector for C++17, Python 3, Java 17 — changing language loads that language's starter code only when the editor is empty or still holds the previous starter; your written code is never overwritten. Pasting code inserts it verbatim — the editor never applies a second indentation pass to pasted text (`autoIndentOnPaste: false`, `formatOnPaste: false`; see `src/lib/editorOptions.ts`) — while pressing Enter keeps auto-indenting from the language rules (`autoIndent: 'full'`). Tab width is the configured one (4 for Python, 2 for C++/Java); the editor never guesses it from the file content (`detectIndentation: false`).
 - **Run**: executes the code against the problem's sample test cases and shows per-sample verdict, stdout, stderr, compile output, time, and memory. No submission is created.
-- **Submit**: creates a `submissions/{id}` document (`status: "pending"`), then the judge runs the code against the full hidden suite and writes back the verdict, time, memory, passed/total cases, and score. Submit responses never contain hidden test content — only pass/fail, time, and memory per case.
-- **Architecture** (`api/judge/run.ts`, POST `/api/judge/run`): a self-contained Vercel function — it imports nothing from `src/` (a shared import crashed a previous project with `FUNCTION_INVOCATION_FAILED`). The flow is:
-  1. Verify the caller's Firebase ID token OFFLINE: the RS256 signature is checked locally against Google's public JWKS (fetched once per process from `https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com` and cached in memory, refreshed only when a token's `kid` is unknown), plus `iss` / `aud` / `exp` checks. Verified tokens are additionally cached per token (keyed by a hash of the token, honouring `exp`, capped at 10 minutes). There is NO per-request call to Google's tokeninfo endpoint — that design prompted the user for approval on every submission during local testing, so it was replaced. If the signing keys cannot be fetched, auth fails closed (401). The offline verifier (`verifyJwtWithJwks`) is a pure function of (token, keys, project id) and is unit-tested locally with a locally generated RSA key pair — no network involved.
-  2. Rate limit: 10 requests per caller per minute (429 beyond that).
-  3. Validate the request (language, source ≤ 64 KB, mode, submission ownership).
-  4. Sign in as the dedicated judge service user (admin role; `JUDGE_SERVICE_EMAIL` / `JUDGE_SERVICE_PASSWORD`) and read the problem + hidden test cases through the Firestore REST API with that service token. The client never sends or receives hidden tests.
-  5. Execute each case on Judge0 (sandboxed, network-isolated) with the problem's time/memory limits, polling with backoff. Verdict priority: Compilation Error > Time Limit Exceeded > Memory Limit Exceeded > Runtime Error > Wrong Answer > Accepted. Accepted is only reported when stdout matches the expected output under trailing-whitespace normalisation.
-  6. Submit mode updates the submission document with the verdict. If Judge0 is unreachable or judging cannot finish, the submission is marked `internal-error` and the caller gets HTTP 502 — never a fake Accepted.
-- **Languages**: adding one is a one-entry change in `src/lib/languages.ts` (Judge0 id, Monaco language, starter code) plus the matching entry in `api/judge/run.ts`. Judge0 ids verified live against `https://ce.judge0.com/languages` on 2026-12-02: C++ (GCC 9.2.0) = 54, Python (3.8.1) = 71, Java (JDK 17.0.6) = 91. Judge0 CE has no separate Memory Limit Exceeded status id — MLE is detected from the status/stderr text mentioning the memory limit, plus a memory-at-limit + OOM-kill heuristic (a runtime error whose process was killed exactly at the memory limit is reported as MLE). Interpreted languages have no compile step in Judge0, so a Python `SyntaxError`/`IndentationError` (which arrives as a runtime error) is promoted to Compilation Error.
-- **Judge service user**: create a Firebase user (e.g. `judge@codepath.app`), set `role: "admin"` on its `users/{uid}` document, and set `JUDGE_SERVICE_EMAIL` / `JUDGE_SERVICE_PASSWORD` in `.env` and in the Vercel project env vars. Without these, the function answers 503 (it never judges without its service identity).
-- **Submissions** (`/submissions`): your own submissions with problem, language, verdict, time, date; filter by verdict and problem; expand any row to view its source code read-only. Participants can only ever read their own submissions (enforced by the Firestore rules and by the `userId` filter).
+- **Submit**: creates a `submissions/{id}` document (`status: "pending"`), then `api/judge/run.ts` binds execution to the exact stored `code` and `languageKey`, atomically claims `pending -> judging` via Firestore `currentDocument.updateTime` precondition, runs hidden tests on Judge0 with bounded concurrency and transient retries, and returns pass/fail, verdict, time, memory, and score only — **never** `stdout`, `stderr`, `compileOutput`, or hidden test data.
+- **Architecture** (`api/judge/run.ts`, POST `/api/judge/run`): a self-contained Vercel function — it imports nothing from `src/`:
+  1. Verifies the caller's Firebase ID token offline against Google's public JWKS.
+  2. Rate limits requests per user via shared Firestore buckets (`judgeRateLimits`, falling back gracefully if not yet indexed/published) plus a per-IP burst guard.
+  3. Validates source/language binding and atomically claims `pending -> judging` before reading hidden test cases or executing code.
+  4. Signs in as the dedicated judge service user (`JUDGE_SERVICE_EMAIL` / `JUDGE_SERVICE_PASSWORD`) to read problems, hidden test cases, and write verdicts / recompute `contestStandings/{contestId}`.
+  5. Executes cases on Judge0 with `AbortController` timeouts, bounded retries (`429`/`502`/`503`/`504`), Case 0 CE fast-fail gate, and concurrency of `2`. If Judge0 fails, the submission is marked `internal-error` and HTTP `502` is returned — never a fake verdict.
+- **Languages**: C++17 (`54`), Python 3 (`71`), Java 17 (`91`) in `src/lib/languages.ts` and `api/judge/run.ts`.
+- **Judge service user**: create a Firebase user (e.g. `judge@codepath.app`), set `role: "admin"` on its `users/{uid}` document, and set `JUDGE_SERVICE_EMAIL` / `JUDGE_SERVICE_PASSWORD` in `.env` and Vercel env vars.
+- **Submissions** (`/submissions`): own submissions with problem, language, verdict, time, date; filter by verdict and problem; expand any row to view source code read-only.
 
-### 6. Seed demo data (optional but recommended)
+### 6. Seed demo data (optional)
 
 ```bash
 npm run seed
 ```
 
-This writes 8 demo problems and 4 demo contests to Firestore. Every seeded
-document has `isDemo: true` and is shown in the UI with a **Demo data** badge.
-The seed is idempotent — problems are upserted by slug and contests by title,
-so re-running it updates the demo data instead of duplicating it. Demo
-problems each carry 2 sample test cases (with explanations) and 2 hidden test
-cases.
+Writes 8 demo problems and 4 demo contests (upsert by slug/title).
 
 ### 7. Run the app
 
@@ -230,7 +224,7 @@ cases.
 npm run dev
 ```
 
-Open http://localhost:5173.
+Open http://localhost:3000 (Express + Vite middleware serving the SPA and `/api/*` endpoints).
 
 ## Creating an admin
 
@@ -244,16 +238,15 @@ Self-registration always creates participants. To make an admin:
 
 | Command | Description |
 | --- | --- |
-| `npm run dev` | Start the dev server |
-| `npm run build` | Typecheck + production build |
-| `npm run typecheck` | TypeScript check only |
-| `npm run preview` | Serve the production build locally |
-| `npm run seed` | Seed demo problems and contests into Firestore |
-| `npm run verify-auth` | Live auth check: register/login/logout + role check with a throwaway test user (deleted afterwards) |
-| `npm run verify-problems` | Live problem-management check as admin + throwaway participant: create/publish/edit/unpublish/delete, hidden-case isolation (deleted afterwards) |
-| `npm run verify-contests` | Offline contest-management check: Dhaka time conversion, problem letters/order/points, leaderboard + tie-break, participant CSV, SHA-256 code/password hashing, display status / visibility. Makes NO Google calls (no tokeninfo, no sign-in, no Firestore). |
-| `npm run verify-dashboard` | Live dashboard/landing query check as admin + throwaway participant (deleted afterwards) |
-| `npm run verify-judge` | Judge check, local mode (default): live Judge0 execution on the public `ce.judge0.com` instance across correct / wrong-answer / compile-error / infinite-loop / runtime-error scenarios in Python 3, C++17 and Java 17, plus an MLE probe, the offline JWT verifier unit test, and a submit-payload leak assertion. Makes NO Google calls (no tokeninfo, no sign-in, no Firestore). With a base URL argument (`npm run verify-judge -- https://codepath-seven-tau.vercel.app`) it runs the full authenticated end-to-end production check instead — that mode signs in with Google services and is NOT run in the local environment. |
+| `npm run dev` | Start Express + Vite dev server on port 3000 |
+| `npm run start` | Start production server (`server.ts`) on port 3000 |
+| `npm run build` | Typecheck + production Vite build |
+| `npm run typecheck` | TypeScript check (`tsconfig.app.json`) |
+| `npm run lint` | Lint check (`oxlint`) |
+| `npx eslint firestore.rules` | Security rules lint (`@firebase/eslint-plugin-security-rules`) |
+| `npm run verify-contests` | Offline contest, join API, config, scoring, and PDF/PNG export checks |
+| `npx tsx scripts/verify-judge-local.ts` | Offline judge security checks + live Judge0 checks |
+| `node --env-file=.env scripts/migrate-contests.mjs --dry-run` | Preview contest secret isolation & schema backfill (`--apply` writes changes) |
 
 ## Project structure
 
@@ -325,8 +318,7 @@ firestore.rules       Role-based Firestore security rules
 ## What is intentionally not built yet
 
 - Editorial content
-- Email verification and password reset flows
-- Approval-based contest registration (registration is open until the deadline; the wizard says so)
-- Full live standings for participants (see the limitation below)
+- Password reset flows
+- Approval-based contest registration (registration is open until the deadline)
 
-See `VERIFICATION.md` for what was checked in this phase.
+See `VERIFICATION.md` for verified checks and pending production deployment actions.

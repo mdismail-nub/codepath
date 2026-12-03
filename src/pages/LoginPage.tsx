@@ -15,7 +15,11 @@ export function LoginPage() {
   const [submitting, setSubmitting] = useState(false)
   const [googleBusy, setGoogleBusy] = useState(false)
 
-  const from = (location.state as { from?: string } | null)?.from ?? '/dashboard'
+  const rawFrom = (location.state as { from?: string } | null)?.from
+  const from =
+    typeof rawFrom === 'string' && rawFrom.startsWith('/') && !rawFrom.startsWith('//')
+      ? rawFrom
+      : '/dashboard'
   const busy = submitting || googleBusy || !isFirebaseConfigured
 
   const handleGoogleSignIn = async () => {
@@ -142,7 +146,11 @@ export function LoginPage() {
 
       <p className="mt-6 text-center text-sm text-zinc-500 dark:text-zinc-400">
         Don&apos;t have an account?{' '}
-        <Link to="/register" className="font-medium text-zinc-900 underline-offset-4 hover:underline dark:text-white">
+        <Link
+          to="/register"
+          state={location.state}
+          className="font-medium text-zinc-900 underline-offset-4 hover:underline dark:text-white"
+        >
           Sign up
         </Link>
       </p>

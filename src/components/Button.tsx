@@ -1,5 +1,5 @@
 import type { ButtonHTMLAttributes, ReactNode } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, type LinkProps } from 'react-router-dom'
 
 type Variant = 'primary' | 'secondary' | 'outline' | 'danger' | 'ghost'
 type Size = 'sm' | 'md' | 'lg'
@@ -44,8 +44,7 @@ export function Button({
   )
 }
 
-interface ButtonLinkProps {
-  to: string
+interface ButtonLinkProps extends Omit<LinkProps, 'className' | 'children'> {
   variant?: Variant
   size?: Size
   className?: string
@@ -58,11 +57,13 @@ export function ButtonLink({
   size = 'md',
   className = '',
   children,
+  ...rest
 }: ButtonLinkProps) {
   return (
     <Link
       to={to}
       className={`inline-flex items-center justify-center gap-2 rounded-lg font-medium transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-zinc-500 ${variants[variant]} ${sizes[size]} ${className}`}
+      {...rest}
     >
       {children}
     </Link>

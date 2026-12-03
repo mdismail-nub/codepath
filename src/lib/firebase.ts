@@ -3,54 +3,18 @@ import { getAuth, type Auth } from 'firebase/auth'
 import { doc, getDocFromServer, getFirestore, type Firestore } from 'firebase/firestore'
 import firebaseAppletConfig from '../../firebase-applet-config.json'
 
-interface AppletFirebaseConfig {
-  apiKey?: string
-  authDomain?: string
-  projectId?: string
-  storageBucket?: string
-  messagingSenderId?: string
-  appId?: string
-  firestoreDatabaseId?: string
-}
+import { resolveFirebaseSettings, type FirebaseBundleConfig } from './firebaseConfig'
 
-const bundled = firebaseAppletConfig as AppletFirebaseConfig
-
-function isUsableConfigValue(value: unknown): value is string {
-  if (typeof value !== 'string') return false
-  const trimmed = value.trim()
-  return trimmed.length > 0 && !trimmed.includes('YOUR_') && trimmed !== 'remixed-project-id'
-}
-
-function pickConfigValue(envValue: unknown, bundledValue: unknown): string | undefined {
-  if (isUsableConfigValue(envValue)) return envValue.trim()
-  if (isUsableConfigValue(bundledValue)) return bundledValue.trim()
-  return undefined
-}
-
-// Prefer explicit non-placeholder VITE_FIREBASE_* env overrides when provided;
-// otherwise use the provisioned config in firebase-applet-config.json.
-const firebaseConfig = {
-  apiKey: pickConfigValue(import.meta.env.VITE_FIREBASE_API_KEY, bundled.apiKey),
-  authDomain: pickConfigValue(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN, bundled.authDomain),
-  projectId: pickConfigValue(import.meta.env.VITE_FIREBASE_PROJECT_ID, bundled.projectId),
-  storageBucket: pickConfigValue(
-    import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
-    bundled.storageBucket,
-  ),
-  messagingSenderId: pickConfigValue(
-    import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
-    bundled.messagingSenderId,
-  ),
-  appId: pickConfigValue(import.meta.env.VITE_FIREBASE_APP_ID, bundled.appId),
-}
-
-const firestoreDatabaseId =
-  pickConfigValue(import.meta.env.VITE_FIREBASE_DATABASE_ID, bundled.firestoreDatabaseId) ?? ''
+const bundled = firebaseAppletConfig as FirebaseBundleConfig
+const resolvedFirebase = resolveFirebaseSettings(
+  import.meta.env as Record<string, unknown>,
+  bundled,
+)
+const firebaseConfig = resolvedFirebase.firebaseConfig
+const firestoreDatabaseId = resolvedFirebase.firestoreDatabaseId
 
 /** True when every required Firebase config field is present. */
-export const isFirebaseConfigured = Object.values(firebaseConfig).every(
-  (value) => typeof value === 'string' && value.length > 0,
-)
+export const isFirebaseConfigured = resolvedFirebase.isConfigured
 
 let app: FirebaseApp | null = null
 let authInstance: Auth | null = null

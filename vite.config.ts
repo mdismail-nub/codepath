@@ -3,16 +3,17 @@ import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import { defineConfig, loadEnv, type Plugin } from 'vite'
 
-function attachJudgeMiddleware(
+function attachApiRoute(
   middlewares: {
     use: (
       path: string,
       fn: (req: IncomingMessage, res: ServerResponse, next: () => void) => void,
     ) => void
   },
+  routePath: string,
   loadHandler: () => Promise<(req: unknown, res: unknown) => Promise<void>>,
 ) {
-  middlewares.use('/api/judge/run', async (nodeReq, nodeRes) => {
+  middlewares.use(routePath, async (nodeReq, nodeRes) => {
     try {
       const chunks: Buffer[] = []
       for await (const chunk of nodeReq) {
@@ -50,10 +51,10 @@ function attachJudgeMiddleware(
       }
       await handler(req, res)
     } catch (err) {
-      console.error('[vite] /api/judge/run error:', err)
+      console.error(`[vite] ${routePath} error:`, err)
       if (!nodeRes.writableEnded) {
         nodeRes.writeHead(500, { 'Content-Type': 'application/json' })
-        nodeRes.end(JSON.stringify({ error: 'Local judge server error.' }))
+        nodeRes.end(JSON.stringify({ error: 'Local API server error.' }))
       }
     }
   })
@@ -63,17 +64,30 @@ function judgeApiPlugin(): Plugin {
   return {
     name: 'codepath-judge-api',
     configureServer(server) {
-      attachJudgeMiddleware(server.middlewares, async () => {
+      attachApiRoute(server.middlewares, '/api/judge/run', async () => {
         const mod = (await server.ssrLoadModule('/api/judge/run.ts')) as {
+          default: (req: unknown, res: unknown) => Promise<void>
+        }
+        return mod.default
+      })
+      attachApiRoute(server.middlewares, '/api/contests/join', async () => {
+        const mod = (await server.ssrLoadModule('/api/contests/join.ts')) as {
           default: (req: unknown, res: unknown) => Promise<void>
         }
         return mod.default
       })
     },
     configurePreviewServer(server) {
-      attachJudgeMiddleware(server.middlewares, async () => {
+      attachApiRoute(server.middlewares, '/api/judge/run', async () => {
         const { tsImport } = await import('tsx/esm/api')
         const mod = (await tsImport('./api/judge/run.ts', import.meta.url)) as {
+          default: (req: unknown, res: unknown) => Promise<void>
+        }
+        return mod.default
+      })
+      attachApiRoute(server.middlewares, '/api/contests/join', async () => {
+        const { tsImport } = await import('tsx/esm/api')
+        const mod = (await tsImport('./api/contests/join.ts', import.meta.url)) as {
           default: (req: unknown, res: unknown) => Promise<void>
         }
         return mod.default

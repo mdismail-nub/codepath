@@ -29,6 +29,7 @@ import {
   scoringConfigFor,
   type ProblemAttemptStatus,
 } from '../lib/scoring'
+import { exportStandingsPdf, exportStandingsPng } from '../lib/standingsExport'
 import { formatCountdown, formatDhaka } from '../lib/time'
 import type {
   Contest,
@@ -438,9 +439,47 @@ export function ContestWorkspacePage() {
 
       {tab === 'standings' && (
         <section className="mt-5 rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900">
-          <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">
-            Standings {ended ? '(final)' : '(live)'}
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-lg font-semibold text-zinc-900 dark:text-white">
+              Standings {ended ? '(final)' : '(live)'}
+            </h2>
+            <div className="flex flex-wrap gap-1.5">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  exportStandingsPdf({
+                    contest,
+                    rows: standingsRows,
+                    statusLabel: ended
+                      ? 'Final standings'
+                      : running
+                        ? 'Live standings'
+                        : 'Upcoming',
+                  })
+                }
+              >
+                Download PDF
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  exportStandingsPng({
+                    contest,
+                    rows: standingsRows,
+                    statusLabel: ended
+                      ? 'Final standings'
+                      : running
+                        ? 'Live standings'
+                        : 'Upcoming',
+                  })
+                }
+              >
+                Download PNG
+              </Button>
+            </div>
+          </div>
           {standings && standings.updatedAtMs > 0 && (
             <p className="mt-1 text-xs text-zinc-400 dark:text-zinc-500">
               Last updated {formatDhaka(new Date(standings.updatedAtMs))}

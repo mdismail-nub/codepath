@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import express, { type NextFunction, type Request, type Response } from 'express'
+import joinHandler from './api/contests/join.ts'
 import judgeHandler from './api/judge/run.ts'
 
 async function startServer() {
@@ -24,6 +25,17 @@ async function startServer() {
       console.error('[server] /api/judge/run failed:', err)
       if (!res.headersSent) {
         res.status(500).json({ error: 'Judge server encountered an internal error.' })
+      }
+    }
+  })
+
+  app.all('/api/contests/join', async (req: Request, res: Response) => {
+    try {
+      await joinHandler(req, res)
+    } catch (err) {
+      console.error('[server] /api/contests/join failed:', err)
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Contest join server encountered an internal error.' })
       }
     }
   })

@@ -105,8 +105,8 @@ export function SubmissionsPage() {
         </div>
       ) : (
         <>
-          <div className="mt-6 flex flex-wrap gap-3">
-            <div>
+          <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:flex-wrap">
+            <div className="min-w-0">
               <label htmlFor="verdict-filter" className="block text-xs font-medium text-zinc-500 dark:text-zinc-400">
                 Verdict
               </label>
@@ -114,7 +114,7 @@ export function SubmissionsPage() {
                 id="verdict-filter"
                 value={verdictFilter}
                 onChange={(e) => setVerdictFilter(e.target.value as typeof verdictFilter)}
-                className="mt-1 rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900 dark:text-white"
+                className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900 dark:text-white sm:w-auto"
               >
                 <option value="all">All verdicts</option>
                 {(Object.keys(SUBMISSION_STATUS_LABEL) as SubmissionStatus[]).map((status) => (
@@ -124,7 +124,7 @@ export function SubmissionsPage() {
                 ))}
               </select>
             </div>
-            <div>
+            <div className="min-w-0">
               <label htmlFor="problem-filter" className="block text-xs font-medium text-zinc-500 dark:text-zinc-400">
                 Problem
               </label>
@@ -132,7 +132,7 @@ export function SubmissionsPage() {
                 id="problem-filter"
                 value={problemFilter}
                 onChange={(e) => setProblemFilter(e.target.value)}
-                className="mt-1 rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900 dark:text-white"
+                className="mt-1 w-full max-w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm dark:border-zinc-700 dark:bg-zinc-900 dark:text-white sm:w-auto sm:max-w-xs"
               >
                 <option value="all">All problems</option>
                 {problems.map((p) => (

@@ -353,10 +353,10 @@ export function ContestEditor({
               </span>
               <VerdictBadge verdict={submitResult.verdict} />
             </div>
-            <dl className="grid grid-cols-2 gap-2 text-sm">
-              <div>
+            <dl className="grid grid-cols-1 gap-2 text-sm sm:grid-cols-2">
+              <div className="min-w-0">
                 <dt className="text-zinc-500 dark:text-zinc-400">Submission ID</dt>
-                <dd className="font-mono text-xs text-zinc-900 dark:text-white">
+                <dd className="break-all font-mono text-xs text-zinc-900 dark:text-white">
                   {submitResult.submissionId}
                 </dd>
               </div>
@@ -394,12 +394,13 @@ export function ContestEditor({
                 </span>
               ))}
             </div>
-            {(submitResult.compileOutput !== '' || submitResult.stderr !== '') && (
-              <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg bg-zinc-50 p-3 font-mono text-xs text-red-700 dark:bg-zinc-800/60 dark:text-red-300">
-                {submitResult.compileOutput !== ''
-                  ? submitResult.compileOutput
-                  : submitResult.stderr}
-              </pre>
+            {(submitResult.verdict === 'compilation-error' ||
+              submitResult.verdict === 'runtime-error') && (
+              <p className="rounded-lg bg-zinc-50 px-3 py-2 text-xs text-zinc-600 dark:bg-zinc-800/60 dark:text-zinc-300">
+                Compiler and runtime output from hidden test cases is withheld. Use{' '}
+                <span className="font-medium">Run samples</span> to inspect diagnostics against
+                the sample cases.
+              </p>
             )}
             <Link
               to="/submissions"

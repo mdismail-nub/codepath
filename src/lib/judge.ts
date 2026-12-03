@@ -65,8 +65,6 @@ export interface SubmitResponse {
   passedCases: number
   totalCases: number
   score: number
-  compileOutput: string
-  stderr: string
   cases: SubmitCaseResult[]
 }
 

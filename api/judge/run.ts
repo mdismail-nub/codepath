@@ -14,36 +14,23 @@
 //     (server time), and the caller must be registered — a submission
 //     after the contest ends is rejected before any judging. After a
 //     judged contest submission, the function recomputes the contest's
-//     standings document (contestStandings/{contestId}), which is the
-//     only way participants can see the full live leaderboard (they
-//     cannot read each other's submissions — the rules deny it).
+//     standings document (contestStandings/{contestId}).
 //   * The function verifies the caller's Firebase ID token OFFLINE: the
 //     RS256 signature is checked locally against Google's public JWKS
 //     (fetched once per process and cached), plus iss / aud / exp checks.
-//     No per-request call to Google's tokeninfo endpoint — that design
-//     prompted the user for approval on every submission during local
-//     testing, so it was replaced. If the keys cannot be fetched, auth
-//     fails closed (401).
-//   * The function then signs in as a dedicated SERVICE user (an admin in
-//     Firestore; email/password from JUDGE_SERVICE_EMAIL /
-//     JUDGE_SERVICE_PASSWORD) and reads the problem document and the
-//     problems/{id}/hiddenTestCases subcollection through the Firestore
-//     REST API with that service token.
-//   * Submit-mode responses contain per-case pass/fail, time and memory
-//     only — never stdout, never expected output, never hidden inputs.
+//     If keys cannot be fetched, auth fails closed (401).
+//   * The function signs in as a dedicated SERVICE user (admin role in
+//     Firestore) to read problems, hiddenTestCases, and manage verdicts.
+//   * Submit-mode binds execution to the exact stored submission code and
+//     language, claims pending -> judging atomically via Firestore
+//     currentDocument.updateTime precondition (fail-closed), and strips
+//     all stdout / stderr / compileOutput / hidden case details from the
+//     submit response and persisted error fields.
 //   * User code is executed ONLY by Judge0 (sandboxed, network-isolated),
 //     never in this process and never in the browser.
 //   * No fake verdicts: if Judge0 is unreachable or a case cannot be
 //     judged, the submission is marked 'internal-error' and the caller
 //     gets HTTP 502.
-//
-// Required env vars (Vercel project settings / local .env):
-//   VITE_FIREBASE_API_KEY        web API key (Identity Toolkit service sign-in)
-//   VITE_FIREBASE_PROJECT_ID     Firebase project id (token iss/aud check)
-//   JUDGE_SERVICE_EMAIL          service user email (admin role in Firestore)
-//   JUDGE_SERVICE_PASSWORD       service user password
-//   JUDGE0_URL                   optional, default https://ce.judge0.com
-//   JUDGE0_API_KEY               optional, sent as X-Auth-Token when set
 
 import { createHash, createPublicKey, createVerify } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
@@ -71,21 +58,57 @@ function loadAppletConfig(): AppletFirebaseConfig {
   return cachedAppletConfig
 }
 
+function isUsableValue(val: unknown): val is string {
+  if (typeof val !== 'string') return false
+  const trimmed = val.trim()
+  return trimmed.length > 0 && !trimmed.includes('YOUR_') && trimmed !== 'remixed-project-id'
+}
+
+/**
+ * Resolve Firebase project, API key, and database ID for server functions.
+ * Only inherits fields (including `firestoreDatabaseId`) from the bundled
+ * `firebase-applet-config.json` when `VITE_FIREBASE_PROJECT_ID` is unset
+ * or matches the bundled project ID. Prevents targeting the sandbox named
+ * database when deployed against another project such as `codepath-3c65b`.
+ */
+export function resolveServerFirebaseConfig(
+  env: Record<string, string | undefined>,
+  cfg: AppletFirebaseConfig,
+): { projectId: string; apiKey: string; databaseId: string } {
+  const envProjectId = isUsableValue(env.VITE_FIREBASE_PROJECT_ID)
+    ? env.VITE_FIREBASE_PROJECT_ID.trim()
+    : ''
+  const cfgProjectId = isUsableValue(cfg.projectId) ? cfg.projectId.trim() : ''
+  const allowCfgFallback = !envProjectId || envProjectId === cfgProjectId
+
+  const pick = (envVal: string | undefined, cfgVal: string | undefined): string => {
+    if (isUsableValue(envVal)) return envVal.trim()
+    return allowCfgFallback && isUsableValue(cfgVal) ? cfgVal.trim() : ''
+  }
+
+  const projectId = envProjectId || (allowCfgFallback ? cfgProjectId : '')
+  const apiKey = pick(env.VITE_FIREBASE_API_KEY, cfg.apiKey)
+  const rawDb = pick(env.VITE_FIREBASE_DATABASE_ID, cfg.firestoreDatabaseId)
+  const databaseId = rawDb && rawDb !== '(default)' ? rawDb : '(default)'
+  return { projectId, apiKey, databaseId }
+}
+
 export const config = { maxDuration: 60 }
 
 const MAX_SOURCE_BYTES = 64 * 1024
 const MAX_TEST_CASES = 20
 const RATE_LIMIT = 10 // requests per caller per minute
+const IP_BURST_LIMIT = 40 // pre-auth burst guard per IP per minute
 const RATE_WINDOW_MS = 60_000
 const CASE_DEADLINE_MS = 20_000
 const HANDLER_BUDGET_MS = 50_000 // stop starting new cases after this
+const FETCH_TIMEOUT_MS = 10_000
+const JUDGE0_HTTP_TIMEOUT_MS = 12_000
+const JUDGE0_MAX_RETRIES = 2
+const JUDGE0_CONCURRENCY = 2
 const TRUNCATE_LEN = 2048
 
 // --- Languages ------------------------------------------------------------
-// Judge0 language ids verified live against https://ce.judge0.com/languages
-// on 2026-12-02: C++ (GCC 9.2.0) = 54, Python (3.8.1) = 71,
-// Java (JDK 17.0.6) = 91. Mirror of src/lib/languages.ts (kept in sync
-// by hand; the function cannot import it).
 export interface JudgeLanguage {
   key: string
   judge0Id: number
@@ -124,16 +147,6 @@ const VERDICT_LABEL: Record<VerdictStatus, string> = {
   'internal-error': 'Internal Error',
 }
 
-// Judge0 statuses verified live against https://ce.judge0.com/statuses on
-// 2026-12-02. NOTE: Judge0 CE has NO separate "Memory Limit Exceeded"
-// status id. MLE surfaces as a Runtime Error status (usually 11 NZEC or
-// 12 Other) whose description/stderr mentions the memory limit, so the
-// mapping below checks the description text defensively, and the runner
-// also applies a memory-at-limit + "Killed" heuristic (see
-// runOneCaseJudge0). Interpreted languages have no compile step in
-// Judge0, so a Python SyntaxError/IndentationError arrives as a runtime
-// error — the mapping below promotes it to Compilation Error, because
-// the program never ran.
 export function judge0ToVerdict(statusId: number, description: string, stderr: string): VerdictStatus {
   const text = `${description} ${stderr}`.toLowerCase()
   if (text.includes('memory limit')) return 'memory-limit-exceeded'
@@ -180,11 +193,31 @@ const b64decode = (s: string | null | undefined): string => {
     return ''
   }
 }
-const truncate = (s: string, n = TRUNCATE_LEN) => (s.length > n ? s.slice(0, n) : s)
+const sanitizeServiceError = (msg: string): string =>
+  msg.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 256) || 'Judge service error.'
 
-// --- Rate limiting (in-memory, per instance) -------------------------------
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = FETCH_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...init, signal: controller.signal })
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') {
+      throw new Error(`Upstream request timed out after ${Math.round(timeoutMs / 1000)}s.`)
+    }
+    throw err
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// --- Rate limiting (in-memory + Firestore-backed shared bucket) ------------
 const rateMap = new Map<string, number[]>()
-function rateLimited(key: string): boolean {
+function checkMemoryRateLimit(key: string, limitCount: number): boolean {
   const now = Date.now()
   if (rateMap.size > 500) {
     for (const [k, timestamps] of rateMap.entries()) {
@@ -194,7 +227,7 @@ function rateLimited(key: string): boolean {
     }
   }
   const hits = (rateMap.get(key) ?? []).filter((t) => now - t < RATE_WINDOW_MS)
-  if (hits.length >= RATE_LIMIT) {
+  if (hits.length >= limitCount) {
     rateMap.set(key, hits)
     return true
   }
@@ -203,19 +236,98 @@ function rateLimited(key: string): boolean {
   return false
 }
 
+let rateLimitRulesFallbackWarned = false
+
+async function checkSharedRateLimit(
+  projectId: string,
+  serviceTokenValue: string,
+  key: string,
+  databaseId: string,
+  nowMs: number,
+  limitCount = RATE_LIMIT,
+): Promise<boolean> {
+  // Fast in-memory gate first.
+  if (checkMemoryRateLimit(key, limitCount)) return true
+
+  const docId = createHash('sha256').update(key).digest('hex').slice(0, 40)
+  const docPath = `judgeRateLimits/${docId}`
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let existingDoc: Record<string, unknown> | null = null
+    try {
+      existingDoc = await firestoreGet(projectId, serviceTokenValue, docPath, databaseId)
+    } catch (err) {
+      const status = (err as { status?: number }).status
+      if (status === 404) {
+        existingDoc = null
+      } else if (status === 403) {
+        if (!rateLimitRulesFallbackWarned) {
+          rateLimitRulesFallbackWarned = true
+          console.warn(
+            '[judge] judgeRateLimits Firestore collection denied (403); using in-memory limiter until rules are published.',
+          )
+        }
+        return false
+      } else {
+        return false
+      }
+    }
+
+    const decoded = existingDoc
+      ? decodeDoc(existingDoc as { fields?: Record<string, FirestoreValue> })
+      : null
+    const windowStartMs =
+      decoded && typeof decoded.windowStartMs === 'number' ? decoded.windowStartMs : nowMs
+    const inSameWindow = decoded !== null && nowMs - windowStartMs < RATE_WINDOW_MS
+    const currentCount = inSameWindow && typeof decoded.count === 'number' ? decoded.count : 0
+
+    if (currentCount >= limitCount) {
+      return true
+    }
+
+    const nextWindowStart = inSameWindow ? windowStartMs : nowMs
+    const nextCount = currentCount + 1
+    const updateTime =
+      existingDoc && typeof existingDoc.updateTime === 'string'
+        ? existingDoc.updateTime
+        : undefined
+
+    try {
+      await firestorePatchDocument(
+        projectId,
+        serviceTokenValue,
+        docPath,
+        {
+          count: nextCount,
+          windowStartMs: nextWindowStart,
+          updatedAtMs: nowMs,
+        },
+        databaseId,
+        existingDoc ? { updateTime } : { exists: false },
+      )
+      return false
+    } catch (err) {
+      const status = (err as { status?: number }).status
+      if (status === 403) {
+        if (!rateLimitRulesFallbackWarned) {
+          rateLimitRulesFallbackWarned = true
+          console.warn(
+            '[judge] judgeRateLimits Firestore write denied (403); using in-memory limiter until rules are published.',
+          )
+        }
+        return false
+      }
+      if (status === 400 || status === 409 || status === 412) {
+        // Optimistic concurrency collision; retry once.
+        continue
+      }
+      return false
+    }
+  }
+  return false
+}
+
 // --- Caller auth: OFFLINE Firebase ID token verification -----------------
-// Firebase ID tokens are RS256 JWTs signed by Google. Instead of calling
-// Google's tokeninfo endpoint on every request (a network round-trip per
-// submission — during local testing that prompted the user for approval on
-// every single request), the signature is verified LOCALLY against
-// Google's public JWKS, fetched once per process and cached in memory
-// (refreshed only when a token's `kid` is not in the cached set), plus
-// iss / aud / exp checks. Verification results are also cached per token
-// (keyed by a SHA-256 hash of the token — the raw token is never stored),
-// so the same token is never verified twice in one process. If the keys
-// cannot be fetched, auth fails closed (401). On Vercel the JWKS fetch
-// happens at most once per cold start, so production verification needs
-// no per-request Google calls either.
 const JWKS_URL =
   'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com'
 
@@ -237,7 +349,7 @@ async function fetchJwks(): Promise<Jwks> {
   if (jwksCache) return jwksCache
   if (!jwksPromise) {
     jwksPromise = (async () => {
-      const res = await fetch(JWKS_URL)
+      const res = await fetchWithTimeout(JWKS_URL, {}, FETCH_TIMEOUT_MS)
       if (!res.ok) throw new Error('Could not load token signing keys.')
       const data = (await res.json()) as Jwks
       if (!Array.isArray(data.keys) || data.keys.length === 0) {
@@ -246,7 +358,6 @@ async function fetchJwks(): Promise<Jwks> {
       jwksCache = data
       return data
     })()
-    // Allow a later retry after a failed fetch.
     jwksPromise.catch(() => {
       jwksPromise = null
     })
@@ -261,8 +372,6 @@ function b64urlDecode(input: string): Buffer {
 /**
  * Verify an RS256 Firebase ID token against a JWKS. Returns the uid (`sub`)
  * and the token's expiry (ms since epoch). Throws on any failure.
- * Pure function of (token, keys, projectId) — unit-tested locally with a
- * locally generated key pair, no network involved.
  */
 export function verifyJwtWithJwks(
   idToken: string,
@@ -337,8 +446,6 @@ async function verifyIdToken(idToken: string, projectId: string): Promise<string
   try {
     verified = verifyJwtWithJwks(idToken, jwks, projectId)
   } catch (err) {
-    // Unknown kid may mean Google rotated its signing keys — refresh the
-    // JWKS once and retry before rejecting the token.
     if ((err as Error).message === 'Unknown token signing key.') {
       jwksCache = null
       const refreshed = await fetchJwks().catch(() => null)
@@ -363,13 +470,14 @@ async function verifyIdToken(idToken: string, projectId: string): Promise<string
 let serviceToken: { token: string; expiresAt: number } | null = null
 async function getServiceToken(apiKey: string, email: string, password: string): Promise<string> {
   if (serviceToken && serviceToken.expiresAt > Date.now()) return serviceToken.token
-  const res = await fetch(
+  const res = await fetchWithTimeout(
     `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(apiKey)}`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, password, returnSecureToken: true }),
     },
+    FETCH_TIMEOUT_MS,
   )
   if (!res.ok) {
     throw new Error(
@@ -385,7 +493,6 @@ async function getServiceToken(apiKey: string, email: string, password: string):
 }
 
 // --- Firestore REST (service token) ----------------------------------------
-// Minimal decode/encode for the value shapes this function reads/writes.
 type FirestoreValue = Record<string, unknown>
 function decodeValue(value: FirestoreValue | undefined): unknown {
   if (!value) return null
@@ -444,11 +551,13 @@ async function firestoreGet(
   path: string,
   databaseId = '(default)',
 ): Promise<Record<string, unknown>> {
-  const res = await fetch(`${firestoreBase(projectId, databaseId)}/${path}`, {
-    headers: { Authorization: `Bearer ${token}` },
-  })
+  const res = await fetchWithTimeout(
+    `${firestoreBase(projectId, databaseId)}/${path}`,
+    { headers: { Authorization: `Bearer ${token}` } },
+    FETCH_TIMEOUT_MS,
+  )
   if (res.status === 404) throw Object.assign(new Error('Document not found.'), { status: 404 })
-  if (!res.ok) throw new Error(`Firestore read failed (${res.status}).`)
+  if (!res.ok) throw Object.assign(new Error(`Firestore read failed (${res.status}).`), { status: res.status })
   return (await res.json()) as Record<string, unknown>
 }
 
@@ -458,32 +567,32 @@ async function firestoreList(
   collectionPath: string,
   databaseId = '(default)',
 ): Promise<Array<Record<string, unknown>>> {
-  const res = await fetch(
+  const res = await fetchWithTimeout(
     `${firestoreBase(projectId, databaseId)}/${collectionPath}?pageSize=${MAX_TEST_CASES}`,
     { headers: { Authorization: `Bearer ${token}` } },
+    FETCH_TIMEOUT_MS,
   )
-  if (!res.ok) throw new Error(`Firestore read failed (${res.status}).`)
+  if (!res.ok) throw Object.assign(new Error(`Firestore read failed (${res.status}).`), { status: res.status })
   const data = (await res.json()) as { documents?: Array<{ fields?: Record<string, FirestoreValue> }> }
   return (data.documents ?? []).map(decodeDoc)
 }
 
-/**
- * Structured query (runQuery) — the only way to list documents by a
- * field filter over REST. Returns the decoded documents (no ids — the
- * fields carry everything the standings recompute needs).
- */
 async function firestoreRunQuery(
   projectId: string,
   token: string,
   structuredQuery: Record<string, unknown>,
   databaseId = '(default)',
 ): Promise<Array<Record<string, unknown>>> {
-  const res = await fetch(`${firestoreBase(projectId, databaseId)}:runQuery`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ structuredQuery }),
-  })
-  if (!res.ok) throw new Error(`Firestore query failed (${res.status}).`)
+  const res = await fetchWithTimeout(
+    `${firestoreBase(projectId, databaseId)}:runQuery`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ structuredQuery }),
+    },
+    FETCH_TIMEOUT_MS,
+  )
+  if (!res.ok) throw Object.assign(new Error(`Firestore query failed (${res.status}).`), { status: res.status })
   const data = (await res.json()) as Array<{
     document?: { name?: string; fields?: Record<string, FirestoreValue> }
   }>
@@ -492,12 +601,18 @@ async function firestoreRunQuery(
     .map((r) => decodeDoc(r.document as { fields?: Record<string, FirestoreValue> }))
 }
 
+interface PatchPrecondition {
+  updateTime?: string
+  exists?: boolean
+}
+
 async function firestorePatchDocument(
   projectId: string,
   token: string,
   path: string,
   fields: Record<string, unknown>,
   databaseId = '(default)',
+  precondition?: PatchPrecondition,
 ): Promise<void> {
   const params = new URLSearchParams()
   const bodyFields: Record<string, FirestoreValue> = {}
@@ -505,18 +620,28 @@ async function firestorePatchDocument(
     params.append('updateMask.fieldPaths', key)
     bodyFields[key] = encodeValue(value)
   }
-  const res = await fetch(
+  if (precondition?.updateTime) {
+    params.set('currentDocument.updateTime', precondition.updateTime)
+  } else if (typeof precondition?.exists === 'boolean') {
+    params.set('currentDocument.exists', precondition.exists ? 'true' : 'false')
+  }
+  const res = await fetchWithTimeout(
     `${firestoreBase(projectId, databaseId)}/${path}?${params.toString()}`,
     {
       method: 'PATCH',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ fields: bodyFields }),
     },
+    FETCH_TIMEOUT_MS,
   )
-  if (!res.ok) throw new Error(`Failed to update document (${res.status}).`)
+  if (!res.ok) {
+    throw Object.assign(new Error(`Failed to update document (${res.status}).`), {
+      status: res.status,
+    })
+  }
 }
 
-// --- Judge0 client ---------------------------------------------------------
+// --- Judge0 client (timeout + bounded transient retry) ----------------------
 interface Judge0Result {
   token: string
   stdout?: string | null
@@ -536,6 +661,35 @@ export interface JudgeCaseResult {
   compileOutput: string
 }
 
+function isRetryableJudge0Status(status: number): boolean {
+  return status === 429 || status === 502 || status === 503 || status === 504
+}
+
+async function fetchJudge0WithRetry(
+  url: string,
+  init: RequestInit,
+  actionLabel: string,
+): Promise<Response> {
+  let lastError: unknown = null
+  for (let attempt = 0; attempt <= JUDGE0_MAX_RETRIES; attempt++) {
+    try {
+      const res = await fetchWithTimeout(url, init, JUDGE0_HTTP_TIMEOUT_MS)
+      if (res.ok) return res
+      if (!isRetryableJudge0Status(res.status) || attempt === JUDGE0_MAX_RETRIES) {
+        throw new Error(`${actionLabel} failed (${res.status}).`)
+      }
+      lastError = new Error(`${actionLabel} failed (${res.status}).`)
+    } catch (err) {
+      lastError = err
+      if (attempt === JUDGE0_MAX_RETRIES) {
+        throw err instanceof Error ? err : new Error(`${actionLabel} failed.`)
+      }
+    }
+    await sleep(300 * (attempt + 1))
+  }
+  throw lastError instanceof Error ? lastError : new Error(`${actionLabel} failed.`)
+}
+
 export async function runOneCaseJudge0(
   baseUrl: string,
   apiKey: string | undefined,
@@ -547,28 +701,31 @@ export async function runOneCaseJudge0(
 ): Promise<JudgeCaseResult> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' }
   if (apiKey) headers['X-Auth-Token'] = apiKey
-  const create = await fetch(`${baseUrl}/submissions?base64_encoded=true&wait=false`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({
-      source_code: b64encode(source),
-      language_id: language.judge0Id,
-      stdin: b64encode(tc.input),
-      expected_output: b64encode(tc.output),
-      cpu_time_limit: Math.max(0.1, timeLimitMs / 1000),
-      memory_limit: memoryLimitMb * 1024,
-    }),
-  })
-  if (!create.ok) throw new Error(`Judge0 submission failed (${create.status}).`)
+  const create = await fetchJudge0WithRetry(
+    `${baseUrl}/submissions?base64_encoded=true&wait=false`,
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        source_code: b64encode(source),
+        language_id: language.judge0Id,
+        stdin: b64encode(tc.input),
+        expected_output: b64encode(tc.output),
+        cpu_time_limit: Math.max(0.1, timeLimitMs / 1000),
+        memory_limit: memoryLimitMb * 1024,
+      }),
+    },
+    'Judge0 submission',
+  )
   const { token } = (await create.json()) as { token: string }
   let delay = 400
   const deadline = Date.now() + CASE_DEADLINE_MS
   for (;;) {
-    const res = await fetch(
+    const res = await fetchJudge0WithRetry(
       `${baseUrl}/submissions/${token}?base64_encoded=true&fields=stdout,stderr,compile_output,status,time,memory`,
       { headers },
+      'Judge0 poll',
     )
-    if (!res.ok) throw new Error(`Judge0 poll failed (${res.status}).`)
     const data = (await res.json()) as Judge0Result
     const statusId = data.status?.id ?? 0
     if (statusId > 2) {
@@ -614,18 +771,128 @@ export async function runOneCaseJudge0(
   }
 }
 
+// --- Submission verification & claim helpers (exported for tests) ----------
+export function validateSubmissionBinding(args: {
+  submission: Record<string, unknown>
+  uid: string
+  problemId: string
+  language: JudgeLanguage
+  source: string
+}): { status: number; error: string } | null {
+  const { submission, uid, problemId, language, source } = args
+  if (submission.userId !== uid) {
+    return { status: 403, error: 'This submission belongs to a different user.' }
+  }
+  if (submission.problemId !== problemId) {
+    return { status: 400, error: 'Submission does not belong to this problem.' }
+  }
+  if (submission.status !== 'pending') {
+    return { status: 409, error: 'This submission has already been judged or is currently running.' }
+  }
+  if (typeof submission.code !== 'string' || submission.code !== source) {
+    return { status: 409, error: 'Submitted source code does not match the saved submission.' }
+  }
+  const subKey =
+    typeof submission.languageKey === 'string' && submission.languageKey.length > 0
+      ? submission.languageKey
+      : null
+  const subName =
+    typeof submission.language === 'string' && submission.language.length > 0
+      ? submission.language
+      : null
+  const languageMatches = subKey
+    ? subKey === language.key
+    : subName !== null && (subName === language.name || subName === language.key)
+  if (!languageMatches) {
+    return { status: 409, error: 'Submitted language does not match the saved submission.' }
+  }
+  return null
+}
+
+// --- Dependency injection interface for testing ----------------------------
+export interface JudgeHandlerDeps {
+  now: () => number
+  getConfig: () => {
+    projectId: string
+    apiKey: string
+    databaseId: string
+    judgeEmail: string
+    judgePassword: string
+    judge0Url: string
+    judge0Key: string | undefined
+  }
+  verifyCallerToken: (idToken: string, projectId: string) => Promise<string>
+  checkRateLimit: (
+    projectId: string,
+    serviceTokenValue: string,
+    key: string,
+    databaseId: string,
+    nowMs: number,
+  ) => Promise<boolean>
+  getServiceToken: (apiKey: string, email: string, password: string) => Promise<string>
+  firestoreGet: typeof firestoreGet
+  firestoreList: typeof firestoreList
+  firestorePatchDocument: typeof firestorePatchDocument
+  runOneCase: typeof runOneCaseJudge0
+  refreshContestStandings: typeof refreshContestStandings
+}
+
+function defaultDeps(): JudgeHandlerDeps {
+  const appletConfig = loadAppletConfig()
+  const resolved = resolveServerFirebaseConfig(process.env, appletConfig)
+  return {
+    now: () => Date.now(),
+    getConfig: () => ({
+      ...resolved,
+      judgeEmail: process.env.JUDGE_SERVICE_EMAIL ?? '',
+      judgePassword: process.env.JUDGE_SERVICE_PASSWORD ?? '',
+      judge0Url: (process.env.JUDGE0_URL ?? 'https://ce.judge0.com').replace(/\/$/, ''),
+      judge0Key: process.env.JUDGE0_API_KEY || undefined,
+    }),
+    verifyCallerToken: verifyIdToken,
+    checkRateLimit: (projectId, serviceTokenValue, key, databaseId, nowMs) =>
+      checkSharedRateLimit(projectId, serviceTokenValue, key, databaseId, nowMs, RATE_LIMIT),
+    getServiceToken,
+    firestoreGet,
+    firestoreList,
+    firestorePatchDocument,
+    runOneCase: runOneCaseJudge0,
+    refreshContestStandings,
+  }
+}
+
+function callerIpFromReq(req: any): string {
+  const xff = req?.headers?.['x-forwarded-for']
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim()
+  }
+  return String(req?.socket?.remoteAddress ?? 'unknown')
+}
+
 // --- Handler ---------------------------------------------------------------
-export default async function handler(req: any, res: any): Promise<void> {
-  const startedAt = Date.now()
+export async function handleJudgeRequest(
+  req: any,
+  res: any,
+  depsOverride?: Partial<JudgeHandlerDeps>,
+): Promise<void> {
+  const deps: JudgeHandlerDeps = { ...defaultDeps(), ...depsOverride }
+  const startedAt = deps.now()
   const send = (status: number, body: Record<string, unknown>) => {
     res.status(status).json(body)
   }
+
   try {
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST')
       send(405, { error: 'Method not allowed. Use POST /api/judge/run.' })
       return
     }
+
+    if (checkMemoryRateLimit(`ip:${callerIpFromReq(req)}`, IP_BURST_LIMIT)) {
+      send(429, { error: 'Too many requests from this address. Please slow down.' })
+      return
+    }
+
     let body = req.body ?? {}
     if (typeof body === 'string') {
       try {
@@ -640,25 +907,8 @@ export default async function handler(req: any, res: any): Promise<void> {
       unknown
     >
 
-    const pickEnvOrConfig = (envVal: string | undefined, cfgVal: string | undefined): string => {
-      if (envVal && envVal.trim() && !envVal.includes('YOUR_') && envVal !== 'remixed-project-id') {
-        return envVal.trim()
-      }
-      if (cfgVal && cfgVal.trim() && !cfgVal.includes('YOUR_') && cfgVal !== 'remixed-project-id') {
-        return cfgVal.trim()
-      }
-      return ''
-    }
-    const appletConfig = loadAppletConfig()
-    const projectId = pickEnvOrConfig(process.env.VITE_FIREBASE_PROJECT_ID, appletConfig.projectId)
-    const apiKey = pickEnvOrConfig(process.env.VITE_FIREBASE_API_KEY, appletConfig.apiKey)
-    const databaseId =
-      pickEnvOrConfig(process.env.VITE_FIREBASE_DATABASE_ID, appletConfig.firestoreDatabaseId) ||
-      '(default)'
-    const judgeEmail = process.env.JUDGE_SERVICE_EMAIL ?? ''
-    const judgePassword = process.env.JUDGE_SERVICE_PASSWORD ?? ''
-    const judge0Url = (process.env.JUDGE0_URL ?? 'https://ce.judge0.com').replace(/\/$/, '')
-    const judge0Key = process.env.JUDGE0_API_KEY || undefined
+    const { projectId, apiKey, databaseId, judgeEmail, judgePassword, judge0Url, judge0Key } =
+      deps.getConfig()
 
     // --- Caller auth (never trust a client-supplied uid) ---
     if (typeof idToken !== 'string' || idToken.length === 0) {
@@ -671,13 +921,9 @@ export default async function handler(req: any, res: any): Promise<void> {
     }
     let uid: string
     try {
-      uid = await verifyIdToken(idToken, projectId)
+      uid = await deps.verifyCallerToken(idToken, projectId)
     } catch (err) {
       send(401, { error: (err as Error).message })
-      return
-    }
-    if (rateLimited(`judge:${uid}`)) {
-      send(429, { error: 'Rate limit exceeded: max 10 judge requests per minute.' })
       return
     }
 
@@ -690,7 +936,7 @@ export default async function handler(req: any, res: any): Promise<void> {
       send(400, { error: `Unsupported language: ${String(languageKey ?? '')}.` })
       return
     }
-    const language = getLanguage(languageKey as string) as JudgeLanguage
+    const language = getLanguage(languageKey) as JudgeLanguage
     if (typeof source !== 'string' || source.length === 0) {
       send(400, { error: 'Source code is required.' })
       return
@@ -725,18 +971,23 @@ export default async function handler(req: any, res: any): Promise<void> {
       return
     }
 
-    // --- Load problem + test cases server-side (service token) ---
+    // --- Sign in as service account (needed for rate limit + Firestore) ---
     let serviceTokenValue: string
     try {
-      serviceTokenValue = await getServiceToken(apiKey, judgeEmail, judgePassword)
+      serviceTokenValue = await deps.getServiceToken(apiKey, judgeEmail, judgePassword)
     } catch (err) {
       send(502, { error: (err as Error).message })
       return
     }
 
+    if (await deps.checkRateLimit(projectId, serviceTokenValue, `judge:${uid}`, databaseId, deps.now())) {
+      send(429, { error: `Rate limit exceeded: max ${RATE_LIMIT} judge requests per minute.` })
+      return
+    }
+
     let problem: Record<string, unknown>
     try {
-      const doc = await firestoreGet(projectId, serviceTokenValue, `problems/${problemId}`, databaseId)
+      const doc = await deps.firestoreGet(projectId, serviceTokenValue, `problems/${problemId}`, databaseId)
       problem = decodeDoc(doc as { fields?: Record<string, FirestoreValue> })
     } catch (err) {
       const status = (err as { status?: number }).status
@@ -767,19 +1018,21 @@ export default async function handler(req: any, res: any): Promise<void> {
       return
     }
 
-    // Submit mode: verify submission ownership, replay status, and contest
-    // gates BEFORE loading hidden test cases or executing code.
+    // Submit mode: verify submission ownership, binding, replay status,
+    // contest gates, and atomically claim pending -> judging (fail-closed)
+    // BEFORE loading hidden test cases or executing code.
     let contestForStandings: { id: string; data: Record<string, unknown> } | null = null
     if (mode === 'submit') {
+      let rawSubmissionDoc: Record<string, unknown>
       let submission: Record<string, unknown>
       try {
-        const doc = await firestoreGet(
+        rawSubmissionDoc = await deps.firestoreGet(
           projectId,
           serviceTokenValue,
           `submissions/${submissionId as string}`,
           databaseId,
         )
-        submission = decodeDoc(doc as { fields?: Record<string, FirestoreValue> })
+        submission = decodeDoc(rawSubmissionDoc as { fields?: Record<string, FirestoreValue> })
       } catch (err) {
         const status = (err as { status?: number }).status
         if (status === 404) {
@@ -788,16 +1041,16 @@ export default async function handler(req: any, res: any): Promise<void> {
         }
         throw err
       }
-      if (submission.userId !== uid) {
-        send(403, { error: 'This submission belongs to a different user.' })
-        return
-      }
-      if (submission.problemId !== problemId) {
-        send(400, { error: 'Submission does not belong to this problem.' })
-        return
-      }
-      if (submission.status !== 'pending') {
-        send(409, { error: 'This submission has already been judged or is currently running.' })
+
+      const bindingError = validateSubmissionBinding({
+        submission,
+        uid,
+        problemId,
+        language,
+        source,
+      })
+      if (bindingError) {
+        send(bindingError.status, { error: bindingError.error })
         return
       }
 
@@ -813,7 +1066,7 @@ export default async function handler(req: any, res: any): Promise<void> {
       if (effectiveContestId) {
         let contestData: Record<string, unknown>
         try {
-          const doc = await firestoreGet(
+          const doc = await deps.firestoreGet(
             projectId,
             serviceTokenValue,
             `contests/${effectiveContestId}`,
@@ -846,7 +1099,7 @@ export default async function handler(req: any, res: any): Promise<void> {
           typeof contestData.endAt === 'string' ? Date.parse(contestData.endAt) : null
         let participantExists = false
         try {
-          await firestoreGet(
+          await deps.firestoreGet(
             projectId,
             serviceTokenValue,
             `contestParticipants/${effectiveContestId}_${uid}`,
@@ -866,7 +1119,7 @@ export default async function handler(req: any, res: any): Promise<void> {
           },
           problemId,
           participantExists,
-          nowMs: Date.now(),
+          nowMs: deps.now(),
         })
         if (gate) {
           send(gate.status, { error: gate.error })
@@ -875,16 +1128,31 @@ export default async function handler(req: any, res: any): Promise<void> {
         contestForStandings = { id: effectiveContestId, data: contestData }
       }
 
-      await markSubmission(
-        projectId,
-        serviceTokenValue,
-        submissionId as string,
-        {
-          status: 'judging',
-          verdict: VERDICT_LABEL.judging,
-        },
-        databaseId,
-      ).catch(() => undefined)
+      const updateTime =
+        typeof rawSubmissionDoc.updateTime === 'string' ? rawSubmissionDoc.updateTime : undefined
+      try {
+        await deps.firestorePatchDocument(
+          projectId,
+          serviceTokenValue,
+          `submissions/${encodeURIComponent(submissionId as string)}`,
+          {
+            status: 'judging',
+            verdict: VERDICT_LABEL.judging,
+          },
+          databaseId,
+          updateTime ? { updateTime } : undefined,
+        )
+      } catch (err) {
+        const status = (err as { status?: number }).status
+        if (status === 400 || status === 409 || status === 412) {
+          send(409, {
+            error: 'This submission has already been claimed or is currently running.',
+          })
+          return
+        }
+        send(502, { error: 'Could not claim submission for judging.' })
+        return
+      }
     }
 
     let cases: Array<{ input: string; output: string }>
@@ -898,25 +1166,27 @@ export default async function handler(req: any, res: any): Promise<void> {
         .slice(0, MAX_TEST_CASES)
         .map((s) => ({ input: String(s.input ?? ''), output: String(s.output ?? '') }))
     } else {
-      const hidden = await firestoreList(
+      const hidden = await deps.firestoreList(
         projectId,
         serviceTokenValue,
         `problems/${problemId}/hiddenTestCases`,
         databaseId,
       )
       if (hidden.length === 0) {
-        await markSubmission(
-          projectId,
-          serviceTokenValue,
-          submissionId as string,
-          {
-            status: 'internal-error',
-            verdict: VERDICT_LABEL['internal-error'],
-            error: 'This problem has no hidden test cases configured.',
-            judgedAt: new Date(),
-          },
-          databaseId,
-        ).catch(() => undefined)
+        await deps
+          .firestorePatchDocument(
+            projectId,
+            serviceTokenValue,
+            `submissions/${encodeURIComponent(submissionId as string)}`,
+            {
+              status: 'internal-error',
+              verdict: VERDICT_LABEL['internal-error'],
+              error: 'This problem has no hidden test cases configured.',
+              judgedAt: new Date(deps.now()),
+            },
+            databaseId,
+          )
+          .catch(() => undefined)
         send(502, { error: 'This problem has no hidden test cases configured.' })
         return
       }
@@ -926,45 +1196,77 @@ export default async function handler(req: any, res: any): Promise<void> {
       }))
     }
 
-    // --- Execute cases on Judge0 (sandboxed; never in this process) ---
-    const caseResults: JudgeCaseResult[] = []
+    // --- Execute cases on Judge0 (bounded concurrency after Case 0 CE gate) ---
+    const orderedResults: Array<JudgeCaseResult | undefined> = new Array(cases.length)
     let judgeFailed: string | null = null
-    for (let i = 0; i < cases.length; i++) {
-      if (Date.now() - startedAt > HANDLER_BUDGET_MS) {
+
+    if (cases.length > 0) {
+      if (deps.now() - startedAt > HANDLER_BUDGET_MS) {
         judgeFailed = 'Judging stopped early: the 50s function budget was reached.'
-        break
-      }
-      try {
-        const result = await runOneCaseJudge0(
-          judge0Url,
-          judge0Key,
-          source,
-          language,
-          cases[i],
-          timeLimitMs,
-          memoryLimitMb,
-        )
-        caseResults.push(result)
-        // A compile error fails every case the same way — do not re-run.
-        if (result.verdict === 'compilation-error') {
-          for (let j = i + 1; j < cases.length; j++) {
-            caseResults.push({
-              verdict: 'compilation-error',
-              timeMs: null,
-              memoryKb: null,
-              stdout: '',
-              stderr: '',
-              compileOutput: result.compileOutput,
-            })
+      } else {
+        try {
+          const first = await deps.runOneCase(
+            judge0Url,
+            judge0Key,
+            source,
+            language,
+            cases[0],
+            timeLimitMs,
+            memoryLimitMb,
+          )
+          orderedResults[0] = first
+          if (first.verdict === 'compilation-error') {
+            for (let j = 1; j < cases.length; j++) {
+              orderedResults[j] = {
+                verdict: 'compilation-error',
+                timeMs: null,
+                memoryKb: null,
+                stdout: '',
+                stderr: '',
+                compileOutput: first.compileOutput,
+              }
+            }
           }
-          break
+        } catch (err) {
+          judgeFailed = sanitizeServiceError((err as Error).message || 'Judge0 request failed.')
         }
-      } catch (err) {
-        judgeFailed = (err as Error).message || 'Judge0 request failed.'
-        break
       }
     }
 
+    if (!judgeFailed && cases.length > 1 && orderedResults[0]?.verdict !== 'compilation-error') {
+      let nextIndex = 1
+      const workers = Array.from(
+        { length: Math.min(JUDGE0_CONCURRENCY, cases.length - 1) },
+        async () => {
+          for (;;) {
+            if (judgeFailed) return
+            const idx = nextIndex++
+            if (idx >= cases.length) return
+            if (deps.now() - startedAt > HANDLER_BUDGET_MS) {
+              judgeFailed = 'Judging stopped early: the 50s function budget was reached.'
+              return
+            }
+            try {
+              orderedResults[idx] = await deps.runOneCase(
+                judge0Url,
+                judge0Key,
+                source,
+                language,
+                cases[idx],
+                timeLimitMs,
+                memoryLimitMb,
+              )
+            } catch (err) {
+              judgeFailed = sanitizeServiceError((err as Error).message || 'Judge0 request failed.')
+              return
+            }
+          }
+        },
+      )
+      await Promise.all(workers)
+    }
+
+    const caseResults = orderedResults.filter((r): r is JudgeCaseResult => r !== undefined)
     const maxTimeMs = caseResults.reduce<number | null>(
       (max, c) => (c.timeMs === null ? max : max === null ? c.timeMs : Math.max(max, c.timeMs)),
       null,
@@ -977,26 +1279,29 @@ export default async function handler(req: any, res: any): Promise<void> {
     const passedCases = caseResults.filter((c) => c.verdict === 'accepted').length
 
     if (judgeFailed || caseResults.length < cases.length) {
-      const message =
-        judgeFailed ?? 'Not all test cases could be judged before the deadline.'
+      const message = sanitizeServiceError(
+        judgeFailed ?? 'Not all test cases could be judged before the deadline.',
+      )
       if (mode === 'submit') {
-        await markSubmission(
-          projectId,
-          serviceTokenValue,
-          submissionId as string,
-          {
-            status: 'internal-error',
-            verdict: VERDICT_LABEL['internal-error'],
-            timeMs: maxTimeMs ?? 0,
-            memoryKb: maxMemoryKb ?? 0,
-            passedCases,
-            totalCases: cases.length,
-            score: 0,
-            error: message,
-            judgedAt: new Date(),
-          },
-          databaseId,
-        ).catch(() => undefined)
+        await deps
+          .firestorePatchDocument(
+            projectId,
+            serviceTokenValue,
+            `submissions/${encodeURIComponent(submissionId as string)}`,
+            {
+              status: 'internal-error',
+              verdict: VERDICT_LABEL['internal-error'],
+              timeMs: maxTimeMs ?? 0,
+              memoryKb: maxMemoryKb ?? 0,
+              passedCases: 0,
+              totalCases: cases.length,
+              score: 0,
+              error: message,
+              judgedAt: new Date(deps.now()),
+            },
+            databaseId,
+          )
+          .catch(() => undefined)
       }
       send(502, { error: `Judge service failed: ${message}` })
       return
@@ -1018,9 +1323,6 @@ export default async function handler(req: any, res: any): Promise<void> {
         break
       }
     }
-    const firstErrorCase = caseResults.find((c) => c.verdict !== 'accepted')
-    const compileOutput = truncate(firstErrorCase?.compileOutput ?? '')
-    const stderr = truncate(firstErrorCase?.stderr ?? '')
 
     if (mode === 'run') {
       send(200, {
@@ -1034,9 +1336,9 @@ export default async function handler(req: any, res: any): Promise<void> {
           index,
           passed: c.verdict === 'accepted',
           verdict: c.verdict,
-          stdout: c.stdout,
-          stderr: c.stderr,
-          compileOutput: c.compileOutput,
+          stdout: c.stdout.slice(0, TRUNCATE_LEN),
+          stderr: c.stderr.slice(0, TRUNCATE_LEN),
+          compileOutput: c.compileOutput.slice(0, TRUNCATE_LEN),
           timeMs: c.timeMs,
           memoryKb: c.memoryKb,
         })),
@@ -1044,39 +1346,42 @@ export default async function handler(req: any, res: any): Promise<void> {
       return
     }
 
-    // Submit mode: persist the verdict and return NO hidden test content.
+    // Submit mode: persist the verdict and return NO hidden test content or
+    // user-controlled stdout/stderr/compileOutput from hidden-test runs.
     const score = verdict === 'accepted' ? points : 0
-    await markSubmission(
-      projectId,
-      serviceTokenValue,
-      submissionId as string,
-      {
-        status: verdict,
-        verdict: VERDICT_LABEL[verdict],
-        timeMs: maxTimeMs ?? 0,
-        memoryKb: maxMemoryKb ?? 0,
-        passedCases,
-        totalCases: cases.length,
-        score,
-        judgedAt: new Date(),
-      },
-      databaseId,
-    ).catch((err) => {
-      throw new Error(`Judged as ${verdict} but failed to save the result: ${(err as Error).message}`)
-    })
-    // Standings: recompute the contest's leaderboard (best-effort — a
-    // failed recompute never fails the already-judged submission, and
-    // the next judged submission recomputes again).
-    if (contestForStandings) {
-      await refreshContestStandings(
+    await deps
+      .firestorePatchDocument(
         projectId,
         serviceTokenValue,
-        contestForStandings.id,
-        contestForStandings.data,
+        `submissions/${encodeURIComponent(submissionId as string)}`,
+        {
+          status: verdict,
+          verdict: VERDICT_LABEL[verdict],
+          timeMs: maxTimeMs ?? 0,
+          memoryKb: maxMemoryKb ?? 0,
+          passedCases,
+          totalCases: cases.length,
+          score,
+          judgedAt: new Date(deps.now()),
+        },
         databaseId,
-      ).catch((err) => {
-        console.error('Standings recompute failed:', (err as Error).message)
+      )
+      .catch((err) => {
+        throw new Error(`Judged as ${verdict} but failed to save the result: ${(err as Error).message}`)
       })
+
+    if (contestForStandings) {
+      await deps
+        .refreshContestStandings(
+          projectId,
+          serviceTokenValue,
+          contestForStandings.id,
+          contestForStandings.data,
+          databaseId,
+        )
+        .catch((err) => {
+          console.error('Standings recompute failed:', (err as Error).message)
+        })
     }
     send(
       200,
@@ -1088,51 +1393,24 @@ export default async function handler(req: any, res: any): Promise<void> {
         passedCases,
         totalCases: cases.length,
         score,
-        compileOutput,
-        stderr,
         caseResults,
       }),
     )
   } catch (err) {
-    // Never crash with an unhandled exception / FUNCTION_INVOCATION_FAILED.
-    const message = (err as Error)?.message || 'Judge request failed.'
+    const message = sanitizeServiceError((err as Error)?.message || 'Judge request failed.')
     try {
       send(502, { error: `Judge service failed: ${message}` })
     } catch {
-      // Response already sent; nothing more to do.
+      // Response already sent.
     }
   }
 }
 
-async function markSubmission(
-  projectId: string,
-  token: string,
-  submissionId: string,
-  fields: Record<string, unknown>,
-  databaseId = '(default)',
-): Promise<void> {
-  await firestorePatchDocument(
-    projectId,
-    token,
-    `submissions/${encodeURIComponent(submissionId)}`,
-    fields,
-    databaseId,
-  )
+export default async function handler(req: any, res: any): Promise<void> {
+  await handleJudgeRequest(req, res)
 }
 
-// --- Contest standings (Prompt 5) ----------------------------------------
-// The standings document (contestStandings/{contestId}) is the one place
-// participants can see the full live leaderboard: they cannot read each
-// other's submissions (the rules deny it — submission code would leak),
-// so the leaderboard cannot be computed in the browser. This function
-// recomputes it server-side after every judged contest submission.
-//
-// The computation below MIRRORS src/lib/scoring.ts (the client-side
-// engine) — the function cannot import from src/ (Vercel functions must
-// stay self-contained; a shared import crashed the project before).
-// Both are tested with the same fixtures (scripts/verify-judge-local.ts
-// and scripts/verify-contests-local.ts), so a drift shows up in tests.
-
+// --- Contest standings -----------------------------------------------------
 export interface StandingsProblem {
   problemId: string
   letter: string
@@ -1186,7 +1464,6 @@ const ATTEMPT_STATUSES = new Set([
   'compilation-error',
 ])
 
-/** Pure standings computation — same algorithm as src/lib/scoring.ts. */
 export function buildStandingsRows(args: {
   problems: StandingsProblem[]
   participants: StandingsParticipant[]
@@ -1296,12 +1573,6 @@ export function buildStandingsRows(args: {
   return rows
 }
 
-/**
- * Pure contest-submission gate: is this caller allowed to submit to this
- * contest right now? Returns the HTTP status + message to reject with, or
- * null when the submission may proceed. Server time (nowMs) is the
- * authority — a participant's local clock can never extend a contest.
- */
 export function validateContestSubmission(args: {
   contest: {
     problemIds: string[]
@@ -1336,12 +1607,6 @@ export function validateContestSubmission(args: {
   return null
 }
 
-/**
- * Recompute one contest's standings document from the live data.
- * Best-effort by design: callers log and swallow failures — a failed
- * recompute must never fail an already-judged submission, and the next
- * judged submission recomputes again.
- */
 export async function refreshContestStandings(
   projectId: string,
   token: string,
@@ -1456,12 +1721,9 @@ export async function refreshContestStandings(
 }
 
 /**
- * Build the submit-mode response payload. This is a pure function of the
- * judged case results, kept separate so the no-leak property is unit
- * testable: per-case entries carry ONLY pass/fail, verdict, time and
- * memory — never stdout, never expected output, never hidden inputs.
- * stdout lives on the internal JudgeCaseResult and is deliberately not
- * copied here.
+ * Build the submit-mode response payload. Per-case entries and top-level
+ * fields carry ONLY pass/fail, verdict, time, memory, and score — NEVER
+ * stdout, stderr, compileOutput, expected output, or hidden inputs.
  */
 export function buildSubmitPayload(args: {
   submissionId: string
@@ -1471,8 +1733,6 @@ export function buildSubmitPayload(args: {
   passedCases: number
   totalCases: number
   score: number
-  compileOutput: string
-  stderr: string
   caseResults: JudgeCaseResult[]
 }): Record<string, unknown> {
   return {
@@ -1484,8 +1744,6 @@ export function buildSubmitPayload(args: {
     passedCases: args.passedCases,
     totalCases: args.totalCases,
     score: args.score,
-    compileOutput: args.compileOutput,
-    stderr: args.stderr,
     cases: args.caseResults.map((c, index) => ({
       index,
       passed: c.verdict === 'accepted',

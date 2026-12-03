@@ -58,7 +58,9 @@ const app = initializeApp({
   appId: process.env.VITE_FIREBASE_APP_ID,
 })
 const auth = getAuth(app)
-const db = getFirestore(app)
+const rawDatabaseId = process.env.VITE_FIREBASE_DATABASE_ID?.trim() ?? ''
+const databaseId = rawDatabaseId && rawDatabaseId !== '(default)' ? rawDatabaseId : ''
+const db = databaseId ? getFirestore(app, databaseId) : getFirestore(app)
 
 let passed = 0
 let failed = 0
@@ -96,10 +98,16 @@ async function dashboardQueries(uid, label) {
   }
 
   try {
-    const snap = await getDocs(query(collection(db, 'contests'), orderBy('startAt', 'asc')))
-    check(`${label}: contests query`, true, `${snap.size} contests`)
+    const snap = await getDocs(
+      query(
+        collection(db, 'contests'),
+        where('lifecycle', '==', 'published'),
+        where('visibility', '==', 'public'),
+      ),
+    )
+    check(`${label}: public contests query`, true, `${snap.size} contests`)
   } catch (e) {
-    check(`${label}: contests query`, false, e.code ?? e.message)
+    check(`${label}: public contests query`, false, e.code ?? e.message)
   }
 
   try {
@@ -123,10 +131,16 @@ async function landingQueries() {
     check('visitor: published problem count', false, e.code ?? e.message)
   }
   try {
-    const snap = await getCountFromServer(collection(db, 'contests'))
-    check('visitor: contest count', true, `${snap.data().count}`)
+    const snap = await getCountFromServer(
+      query(
+        collection(db, 'contests'),
+        where('lifecycle', '==', 'published'),
+        where('visibility', '==', 'public'),
+      ),
+    )
+    check('visitor: public contest count', true, `${snap.data().count}`)
   } catch (e) {
-    check('visitor: contest count', false, e.code ?? e.message)
+    check('visitor: public contest count', false, e.code ?? e.message)
   }
   try {
     await getCountFromServer(collection(db, 'users'))

@@ -1,5 +1,5 @@
-import { addDoc, collection, doc, serverTimestamp, Timestamp, updateDoc } from 'firebase/firestore'
-import { useMemo, useState } from 'react'
+import { addDoc, collection, doc, getDoc, serverTimestamp, setDoc, Timestamp, updateDoc } from 'firebase/firestore'
+import { useEffect, useMemo, useState } from 'react'
 import { db } from '../lib/firebase'
 import {
   contestInviteUrl,
@@ -96,11 +96,40 @@ export function ContestWizard({
   )
   const [password, setPassword] = useState('')
   const [removePassword, setRemovePassword] = useState(false)
-  const [useAccessCode, setUseAccessCode] = useState(Boolean(initial?.accessCodeHash))
+  const [useAccessCode, setUseAccessCode] = useState(
+    Boolean(initial?.requiresAccessCode || initial?.accessCodeHash),
+  )
   const [regenerateCode, setRegenerateCode] = useState(false)
+  const [existingCodeHash, setExistingCodeHash] = useState<string | null>(
+    initial?.accessCodeHash ?? null,
+  )
+  const [existingPasswordHash, setExistingPasswordHash] = useState<string | null>(
+    initial?.passwordHash ?? null,
+  )
   const [error, setError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [pendingSave, setPendingSave] = useState<ContestLifecycle | null>(null)
+
+  useEffect(() => {
+    if (!initial?.id) return
+    let cancelled = false
+    getDoc(doc(db, 'contestSecrets', initial.id))
+      .then((snap) => {
+        if (cancelled || !snap.exists()) return
+        const data = snap.data()
+        if (typeof data.accessCodeHash === 'string' && data.accessCodeHash) {
+          setExistingCodeHash(data.accessCodeHash)
+          setUseAccessCode(true)
+        }
+        if (typeof data.passwordHash === 'string' && data.passwordHash) {
+          setExistingPasswordHash(data.passwordHash)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [initial?.id])
 
   const startDate = useMemo(() => dhakaWallToDate(startAt), [startAt])
   const endDate = useMemo(() => dhakaWallToDate(endAt), [endAt])
@@ -205,22 +234,21 @@ export function ContestWizard({
       // the option on, or when regenerating on edit. The plaintext is
       // returned to the caller to show once — it is never stored.
       let accessCodePlain: string | undefined
-      let accessCodeHash: string | null = initial?.accessCodeHash ?? null
+      let accessCodeHash: string | null = existingCodeHash
       if (visibility === 'public') {
         accessCodeHash = null
       } else if (useAccessCode) {
-        if (!isEditing || regenerateCode || !initial?.accessCodeHash) {
+        if (!isEditing || regenerateCode || !existingCodeHash) {
           accessCodePlain = generateAccessCode()
           accessCodeHash = await hashAccessCode(accessCodePlain)
         }
       } else {
-        // Private, but the admin unchecked the code option — no code.
         accessCodeHash = null
       }
 
       // Password: a new value replaces the stored hash; empty keeps it
       // (unless the admin asked to remove it).
-      let passwordHash: string | null = initial?.passwordHash ?? null
+      let passwordHash: string | null = existingPasswordHash
       if (password.length > 0) {
         passwordHash = await hashContestPassword(password)
       } else if (removePassword) {
@@ -245,8 +273,12 @@ export function ContestWizard({
         registrationDeadline: deadlineDate ? Timestamp.fromDate(deadlineDate) : null,
         lifecycle,
         visibility,
-        accessCodeHash,
-        passwordHash,
+        // Hashes are isolated in admin-only contestSecrets/{contestId};
+        // public/participant contest docs only carry boolean indicators.
+        accessCodeHash: null,
+        passwordHash: null,
+        requiresAccessCode: Boolean(accessCodeHash),
+        requiresPassword: Boolean(passwordHash),
         contestProblems: normalized,
         problemIds: normalized.map((p) => p.problemId),
       }
@@ -255,6 +287,11 @@ export function ContestWizard({
       if (initial) {
         contestId = initial.id
         await updateDoc(doc(db, 'contests', contestId), data)
+        await setDoc(doc(db, 'contestSecrets', contestId), {
+          accessCodeHash,
+          passwordHash,
+          updatedAt: serverTimestamp(),
+        })
         onSaved(
           contestId,
           accessCodePlain
@@ -269,6 +306,11 @@ export function ContestWizard({
           createdAt: serverTimestamp(),
         })
         contestId = ref.id
+        await setDoc(doc(db, 'contestSecrets', contestId), {
+          accessCodeHash,
+          passwordHash,
+          updatedAt: serverTimestamp(),
+        })
         onSaved(
           contestId,
           {
@@ -512,14 +554,14 @@ export function ContestWizard({
                 type="text"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder={isEditing && initial?.passwordHash ? 'Leave empty to keep the current password' : 'e.g. weekly-13 (min. 4 characters)'}
+                placeholder={isEditing && (initial?.requiresPassword || existingPasswordHash) ? 'Leave empty to keep the current password' : 'e.g. weekly-13 (min. 4 characters)'}
                 className={inputClass}
               />
               <p className={hintClass}>
                 Participants must enter this password to join. Only its hash is
                 stored — the password itself is never saved anywhere.
               </p>
-              {isEditing && initial?.passwordHash && (
+              {isEditing && (initial?.requiresPassword || existingPasswordHash) && (
                 <label className="mt-2 flex items-center gap-2 text-sm text-zinc-700 dark:text-zinc-300">
                   <input
                     type="checkbox"
@@ -549,7 +591,7 @@ export function ContestWizard({
                     </span>
                   </span>
                 </label>
-                {isEditing && initial?.accessCodeHash && useAccessCode && (
+                {isEditing && (initial?.requiresAccessCode || existingCodeHash) && useAccessCode && (
                   <label className="mt-3 flex items-start gap-2 text-sm text-zinc-700 dark:text-zinc-300">
                     <input
                       type="checkbox"

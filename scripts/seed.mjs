@@ -47,20 +47,26 @@ const appletConfig = existsSync(appletConfigPath)
   ? JSON.parse(readFileSync(appletConfigPath, 'utf8'))
   : {}
 
-const pickSeedConfig = (envVal, cfgVal) => {
-  if (typeof envVal === 'string' && envVal.trim() && !envVal.includes('YOUR_') && envVal !== 'remixed-project-id') {
-    return envVal.trim()
-  }
-  if (typeof cfgVal === 'string' && cfgVal.trim() && !cfgVal.includes('YOUR_') && cfgVal !== 'remixed-project-id') {
-    return cfgVal.trim()
+const pickUsable = (val) => {
+  if (typeof val === 'string' && val.trim() && !val.includes('YOUR_') && val !== 'remixed-project-id') {
+    return val.trim()
   }
   return ''
+}
+
+const envProjectId = pickUsable(process.env.VITE_FIREBASE_PROJECT_ID)
+const bundledProjectId = pickUsable(appletConfig.projectId)
+const allowBundledFallback = !envProjectId || envProjectId === bundledProjectId
+const pickSeedConfig = (envVal, cfgVal) => {
+  const fromEnv = pickUsable(envVal)
+  if (fromEnv) return fromEnv
+  return allowBundledFallback ? pickUsable(cfgVal) : ''
 }
 
 const firebaseConfig = {
   apiKey: pickSeedConfig(process.env.VITE_FIREBASE_API_KEY, appletConfig.apiKey),
   authDomain: pickSeedConfig(process.env.VITE_FIREBASE_AUTH_DOMAIN, appletConfig.authDomain),
-  projectId: pickSeedConfig(process.env.VITE_FIREBASE_PROJECT_ID, appletConfig.projectId),
+  projectId: envProjectId || (allowBundledFallback ? bundledProjectId : ''),
   storageBucket: pickSeedConfig(process.env.VITE_FIREBASE_STORAGE_BUCKET, appletConfig.storageBucket),
   messagingSenderId: pickSeedConfig(
     process.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
@@ -78,7 +84,8 @@ if (missing.length > 0) {
   process.exit(1)
 }
 
-const databaseId = pickSeedConfig(process.env.VITE_FIREBASE_DATABASE_ID, appletConfig.firestoreDatabaseId)
+const rawDatabaseId = pickSeedConfig(process.env.VITE_FIREBASE_DATABASE_ID, appletConfig.firestoreDatabaseId)
+const databaseId = rawDatabaseId && rawDatabaseId !== '(default)' ? rawDatabaseId : ''
 const app = initializeApp(firebaseConfig)
 const db = databaseId ? getFirestore(app, databaseId) : getFirestore(app)
 

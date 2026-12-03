@@ -26,53 +26,36 @@ This walkthrough documents the security audit, Firestore rule hardening, judge b
   - Contest `bannerUrl` requires `https?://` scheme in rules and strict URL validation in UI.
   - All strings, lists, numbers, and timestamps across collections have explicit type and upper-bound checks.
 
-## 2. Judge API & Server-Side Execution Hardening (`/api/judge/run.ts`)
+## 2. Judge API & Server-Side Execution Hardening (`/api/judge/run.ts`, `/api/contests/join.ts`)
 
-- **Provisioned Database Targeting**: Loaded `/firebase-applet-config.json` fallback (`projectId`, `apiKey`, `firestoreDatabaseId`) and updated all Firestore REST helpers (`firestoreGet`, `firestoreList`, `firestoreRunQuery`, `firestorePatchDocument`, `markSubmission`, `refreshContestStandings`) to target the configured database ID (`ai-studio-codepath-95ef7782-3fe5-4718-a358-9eeeee3249eb`) instead of `(default)`.
-- **Pre-Execution Replay, Ownership & Lifecycle Gates**:
-  - For `submit` actions, ownership (`submission.userId === uid`), replay protection (`submission.status !== 'pending'` returns HTTP `409`), and contest lifecycle/window/membership validation (`lifecycle` `'draft'`/`'cancelled'` returns HTTP `403`, time window and `problemIds` checks) are verified **before** loading hidden test cases or invoking Judge0.
-  - Practice submissions/runs (`!contestId`) reject unpublished problems (`problem.status !== 'published'`) with HTTP `403` before test-case loading or code execution.
-- **In-Memory Rate Limiter Pruning**: `rateLimited()` prunes expired timestamps and empty user entries from `rateMap` on every check so long-lived runtimes do not accumulate unbounded memory.
+- **Project-Aware Firebase & Database Resolution**: Added `resolveServerFirebaseConfig` / `resolveFirebaseSettings` so overriding `VITE_FIREBASE_PROJECT_ID` (for example `codepath-3c65b`) without `VITE_FIREBASE_DATABASE_ID` targets `(default)` rather than inheriting the sandbox named database from `/firebase-applet-config.json`.
+- **Submit Output Sanitization & Source/Language Binding**:
+  - `validateSubmissionBinding` verifies `submission.userId`, `problemId`, `status === 'pending'`, exact `submission.code === source`, and matching `languageKey`/`language` **before** reading hidden test cases or calling Judge0.
+  - `pending -> judging` claims use Firestore `currentDocument.updateTime` preconditions (fail-closed HTTP `409` on contention or replay).
+  - Submit-mode responses (`buildSubmitPayload`) and persisted `submissions/{id}` error updates omit `stdout`, `stderr`, `compileOutput`, and all hidden test inputs/outputs.
+- **Judge0 Resilience & Shared Rate Limiting**:
+  - Added `AbortController` request timeouts, bounded transient retries (`429`, `502`, `503`, `504`), a Case 0 compilation-error fast-fail gate, and bounded concurrency (`2`).
+  - Added Firestore-backed shared rate limiting (`judgeRateLimits/{sha256}`) with graceful in-memory fallback and a pre-auth per-IP burst guard.
+- **Server-Side Private Contest Verification (`/api/contests/join.ts`)**:
+  - Stores SHA-256 access code and password hashes in admin-only `contestSecrets/{contestId}` and verifies joins via `POST /api/contests/join` with constant-time `timingSafeEqual` comparisons and deterministic `{contestId}_{uid}` writes omitting `email`.
+  - Direct client creation of `contestParticipants` for private or password-protected contests is denied by `/firestore.rules`.
 
-## 3. Client Application, Auth & UI Hardening (`/src/*`)
+## 3. Client Application, Exports & UI Hardening (`/src/*`)
 
-- **Google Sign-In & Profile Auto-Provisioning (`/src/contexts/AuthContext.tsx`, `/src/pages/LoginPage.tsx`, `/src/pages/RegisterPage.tsx`)**:
-  - Added `signInWithGoogle()` using `GoogleAuthProvider` and `signInWithPopup`, plus `ensureUserProfile()` to auto-create `/users/{uid}` documents on first login (and upgrade the verified owner email to `role: 'admin'`).
-  - Added `sendEmailVerification` upon email/password registration, `refreshProfile()` for immediate UI sync, and clear error mapping for auth provider/popup errors.
-- **Firestore Client Resilience (`/src/lib/firebase.ts`, `/src/lib/queries.ts`, `/src/components/ErrorBoundary.tsx`)**:
-  - Initialized Firestore with the named database ID from `/firebase-applet-config.json`, added a startup connection check (`getDocFromServer`), structured `handleFirestoreError` logging preserving error codes, and wrapped the root app in an `ErrorBoundary`.
-- **CSV Formula Injection & Banner URL Sanitization (`/src/lib/contests.ts`, `/src/pages/ContestDetailPage.tsx`, `/src/components/ContestWizard.tsx`)**:
-  - Prefixed CSV cells starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with a leading `'` in `csvEscape` to neutralize spreadsheet formula injection while preserving `—` placeholders.
-  - Exported and applied `isSafeHttpUrl()` to reject `javascript:` or non-HTTP(S) `bannerUrl` values before storing or rendering `<img src>`.
-- **Page & Query Fixes**:
-  - Fixed Dashboard recommended problems to filter out all solved problems via `fetchUserProblemProgress(uid)` and compute live contest status.
-  - Fixed Profile page infinite loading state when profile creation is pending and added length validation matching Firestore rules.
-  - Fixed Contest Detail & Workspace pages to check direct participant docs (`fetchContestParticipationDoc`), gate standings listeners on authorization, and guard missing Firebase config.
-  - Added an admin-only idempotent demo data loader (`/src/lib/seedDemo.ts`, `/src/pages/AdminDashboard.tsx`) to populate sample problems, hidden test cases, and contests on demand.
+- **Contest Overview, Join & Workspace (`/src/pages/ContestDetailPage.tsx`, `/src/pages/AdminContestPage.tsx`, `/src/pages/ContestWorkspacePage.tsx`, `/src/components/ContestWizard.tsx`)**:
+  - Stripped `?code=` parameters immediately on load, removed `sessionStorage` bypasses and client-side hash comparisons, hid private contest problems/participants/standings until joined, and routed joins through `POST /api/contests/join`.
+  - Added CodePath PDF (multi-page via `jspdf` + `jspdf-autotable`) and crisp high-DPI PNG standings exports (`src/lib/standingsExport.ts`) with Asia/Dhaka timestamps and zero private email/userId PII.
+- **Google Sign-In, Redirect Safety & Recent Submissions (`/src/contexts/AuthContext.tsx`, `/src/pages/LoginPage.tsx`, `/src/pages/RegisterPage.tsx`, `/src/pages/DashboardPage.tsx`)**:
+  - Validated post-auth `from` redirects as internal paths, added Google sign-in and email verification on signup, and added the `Recent Submissions` widget on `/dashboard`.
+- **CSV Formula Injection & Banner URL Sanitization (`/src/lib/contests.ts`)**:
+  - Prefixed CSV cells starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with `'` and validated `bannerUrl` against `http:`/`https:`.
 
 ---
 
-## PoC Verification
+## Local Verification Coverage
 
-All adversarial validation cases from `/security_spec.md` are blocked by `/firestore.rules` (linted cleanly with `@firebase/eslint-plugin-security-rules` and deployed) and `/api/judge/run.ts`:
+- `npm run typecheck`, `npm run lint`, and `npm run build` verify TypeScript types, linting rules, and production bundling.
+- `npx eslint firestore.rules` validates Firestore rules syntax and security constraints.
+- `npm run verify-contests` tests Asia/Dhaka times, problem ordering, ICPC/Points scoring, `resolveFirebaseSettings`, `handleContestJoinRequest`, and PDF/PNG standings export output.
+- `npx tsx scripts/verify-judge-local.ts` exercises offline JWT verification, Judge0 retry recovery, submit secret-leak regression, source/language binding mismatches, atomic claim replay conflicts, rate limiting, and live Judge0 scenarios.
 
-1. **PII Scraping (`GET /users/{otherUid}`)**:
-   - *Attempt*: Signed-in participant queries another user's `/users/{uid}` document or lists `/users`.
-   - *Result*: Blocked (`PERMISSION_DENIED`) — `/users/{userId}` `get` requires `isOwner(userId) || isAdmin()`, and `list` requires `isAdmin()`.
-2. **Self-Privilege Escalation & Spoofed Unverified Admin**:
-   - *Attempt*: User creates `/users/{uid}` with `role: "admin"`, mutates `role` on update, or signs in with unverified `mdismailpcc0@gmail.com`.
-   - *Result*: Blocked (`PERMISSION_DENIED`) — create permits `role == 'admin'` only when `isBootstrappedAdmin()` (`email_verified == true`), and self-update restricts changed keys to `['displayName', 'bio']`.
-3. **Orphaned Hidden Test Cases & Hidden Case Leakage**:
-   - *Attempt*: Participant reads `/problems/{id}/hiddenTestCases/{caseId}` or admin creates a hidden case under a nonexistent problem.
-   - *Result*: Blocked (`PERMISSION_DENIED`) — hidden cases require `isAdmin()` and `exists(/databases/$(database)/documents/problems/$(problemId))`.
-4. **Submission Verdict Forgery, Replay & Contest Window Bypass**:
-   - *Attempt*: Client submits `/submissions/{id}` with `status: "accepted"`, `score: 999999`, `code > 65536` bytes, backdated `createdAt`, or posts to `/api/judge/run` for an already-judged submission, unpublished problem, or draft/cancelled contest.
-   - *Result*: Blocked — Firestore rules reject non-pending creates, oversized code, and non-`request.time` timestamps; `/api/judge/run` returns HTTP `409` on replay and `403` on draft/cancelled contests or unpublished practice problems before Judge0 execution.
-5. **CSV Formula Injection & Unsafe Contest Banner URLs**:
-   - *Attempt*: Exporting participant CSV with display name `=CMD(...)` or saving `bannerUrl: "javascript:alert(1)"`.
-   - *Result*: Mitigated — `csvEscape` quotes and prefixes `'` before formula triggers (`=`, `+`, `-`, `@`, `\t`, `\r`); `isSafeHttpUrl` blocks non-HTTP(S) URLs in both UI and Firestore rules.
-6. **Offline Logic & Build Verification**:
-   - `npx eslint firestore.rules` verifies rules syntax and security constraints with zero errors.
-   - `npm run verify-contests` exercises `csvEscape`, `buildParticipantCsv`, contest lifecycle, registration, and access-code hashing.
-   - `npx tsx scripts/verify-judge-local.ts` exercises JWT decoding, Judge0 status mapping, payload shaping, contest window gating, and standings recalculation.
-   - `npm run build` (`tsc -b && vite build`) and `npm run lint` (`oxlint`) verify full TypeScript compilation, bundling, and linting.

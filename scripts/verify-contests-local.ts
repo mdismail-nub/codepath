@@ -68,6 +68,18 @@ import {
   scoringConfigFor,
   DEFAULT_SCORING,
 } from '../src/lib/scoring.ts'
+import { resolveFirebaseSettings } from '../src/lib/firebaseConfig.ts'
+import {
+  buildStandingsExportData,
+  computeStandingsPngLayout,
+  generateStandingsPdfBytes,
+} from '../src/lib/standingsExport.ts'
+import {
+  handleContestJoinRequest,
+  resolveJoinFirebaseConfig,
+  verifyContestCredential,
+  type ContestJoinDeps,
+} from '../api/contests/join.ts'
 import type { Timestamp } from 'firebase/firestore'
 
 let passed = 0
@@ -623,6 +635,341 @@ check(
   'clock: non-finite inputs fall back to 0',
   serverClockOffsetMs(Number.NaN, 1000) === 0 && serverClockOffsetMs(1000, Number.NaN) === 0,
 )
+
+// --- (i) Priority 0: Client & Join Firebase config resolution --------------
+{
+  const bundled = {
+    projectId: 'gen-lang-client-0370921259',
+    apiKey: 'sandbox-key',
+    authDomain: 'gen-lang-client-0370921259.firebaseapp.com',
+    firestoreDatabaseId: 'ai-studio-codepath-95ef7782-3fe5-4718-a358-9eeeee3249eb',
+  }
+  const prodPartial = resolveFirebaseSettings(
+    { VITE_FIREBASE_PROJECT_ID: 'codepath-3c65b', VITE_FIREBASE_API_KEY: 'prod-key' },
+    bundled,
+  )
+  check(
+    'priority-0: client override to codepath-3c65b uses (default), never sandbox DB or sandbox authDomain',
+    prodPartial.firebaseConfig.projectId === 'codepath-3c65b' &&
+      prodPartial.firestoreDatabaseId === '' &&
+      prodPartial.restDatabaseId === '(default)' &&
+      prodPartial.firebaseConfig.authDomain === undefined &&
+      prodPartial.isConfigured === false,
+    JSON.stringify(prodPartial),
+  )
+  const prodFull = resolveFirebaseSettings(
+    {
+      VITE_FIREBASE_API_KEY: 'prod-key',
+      VITE_FIREBASE_AUTH_DOMAIN: 'codepath-3c65b.firebaseapp.com',
+      VITE_FIREBASE_PROJECT_ID: 'codepath-3c65b',
+      VITE_FIREBASE_STORAGE_BUCKET: 'codepath-3c65b.firebasestorage.app',
+      VITE_FIREBASE_MESSAGING_SENDER_ID: '123456',
+      VITE_FIREBASE_APP_ID: '1:123456:web:abc',
+    },
+    bundled,
+  )
+  check(
+    'priority-0: full prod env configures client for codepath-3c65b (default) DB',
+    prodFull.firebaseConfig.projectId === 'codepath-3c65b' &&
+      prodFull.firebaseConfig.authDomain === 'codepath-3c65b.firebaseapp.com' &&
+      prodFull.firestoreDatabaseId === '' &&
+      prodFull.restDatabaseId === '(default)' &&
+      prodFull.isConfigured === true,
+    JSON.stringify(prodFull),
+  )
+  const sandbox = resolveFirebaseSettings({}, bundled)
+  check(
+    'priority-0: unset env uses bundled sandbox config and database ID',
+    sandbox.firebaseConfig.projectId === bundled.projectId &&
+      sandbox.firestoreDatabaseId === bundled.firestoreDatabaseId &&
+      sandbox.restDatabaseId === bundled.firestoreDatabaseId,
+  )
+  const explicitDefault = resolveFirebaseSettings(
+    {
+      VITE_FIREBASE_PROJECT_ID: 'codepath-3c65b',
+      VITE_FIREBASE_API_KEY: 'prod-key',
+      VITE_FIREBASE_DATABASE_ID: '(default)',
+    },
+    bundled,
+  )
+  check(
+    'priority-0: explicit (default) normalizes to empty string for Web SDK',
+    explicitDefault.firestoreDatabaseId === '' && explicitDefault.restDatabaseId === '(default)',
+  )
+  const joinCfg = resolveJoinFirebaseConfig(
+    { VITE_FIREBASE_PROJECT_ID: 'codepath-3c65b', VITE_FIREBASE_API_KEY: 'prod-key' },
+    bundled,
+  )
+  check(
+    'priority-0: join endpoint also avoids sandbox DB when project is overridden',
+    joinCfg.projectId === 'codepath-3c65b' && joinCfg.databaseId === '(default)',
+  )
+}
+
+// --- (j) Priority 1B: Server-side private contest join verification --------
+{
+  const secretHash = createHash('sha256').update('K7M2QX9P').digest('hex')
+  const pwExpectedHash = createHash('sha256').update('Secret123').digest('hex')
+  check(
+    'join-cred: case-insensitive code accepted, wrong code rejected',
+    verifyContestCredential({
+      expectedCodeHash: secretHash,
+      expectedPasswordHash: null,
+      accessCode: 'k7m2qx9p',
+      password: '',
+    }).ok &&
+      !verifyContestCredential({
+        expectedCodeHash: secretHash,
+        expectedPasswordHash: null,
+        accessCode: 'WRONG123',
+        password: '',
+      }).ok,
+  )
+  check(
+    'join-cred: password verification is case-sensitive',
+    verifyContestCredential({
+      expectedCodeHash: null,
+      expectedPasswordHash: pwExpectedHash,
+      accessCode: '',
+      password: 'Secret123',
+    }).ok &&
+      !verifyContestCredential({
+        expectedCodeHash: null,
+        expectedPasswordHash: pwExpectedHash,
+        accessCode: '',
+        password: 'secret123',
+      }).ok,
+  )
+
+  const encStr = (s: string) => ({ stringValue: s })
+  const makeJoinRes = () => {
+    const out = { statusCode: 0, body: {} as Record<string, unknown> }
+    const res = {
+      setHeader() {},
+      status(code: number) {
+        out.statusCode = code
+        return {
+          json(b: Record<string, unknown>) {
+            out.body = b
+          },
+        }
+      },
+    }
+    return { res, out }
+  }
+  const baseNow = Date.UTC(2026, 11, 3, 5, 0, 0)
+  const futureEnd = new Date(baseNow + 3_600_000).toISOString()
+
+  const makeJoinDeps = (overrides: Partial<ContestJoinDeps> = {}): Partial<ContestJoinDeps> => ({
+    now: () => baseNow,
+    getConfig: () => ({
+      projectId: 'codepath-3c65b',
+      apiKey: 'fake',
+      databaseId: '(default)',
+      serviceEmail: 'svc@example.com',
+      servicePassword: 'pw',
+    }),
+    verifyCallerToken: async () => 'uid-alice',
+    isRateLimited: () => false,
+    getServiceToken: async () => 'svc-tok',
+    firestoreGet: async (_p, _t, path) => {
+      if (path === 'contests/c1') {
+        return {
+          fields: {
+            lifecycle: encStr('published'),
+            visibility: encStr('private'),
+            endAt: { timestampValue: futureEnd },
+          },
+        }
+      }
+      if (path === 'contestSecrets/c1') {
+        return {
+          fields: {
+            accessCodeHash: encStr(secretHash),
+          },
+        }
+      }
+      if (path === 'users/uid-alice') {
+        return {
+          fields: {
+            displayName: encStr('Alice'),
+            email: encStr('alice@private.example.com'),
+          },
+        }
+      }
+      throw Object.assign(new Error('not found'), { status: 404 })
+    },
+    firestoreCreateDocument: async () => undefined,
+    ...overrides,
+  })
+
+  // 1. Wrong access code -> 403, never creates participant doc
+  {
+    let created = false
+    const { res, out } = makeJoinRes()
+    await handleContestJoinRequest(
+      { method: 'POST', body: { contestId: 'c1', accessCode: 'NOPE', idToken: 'tok' } },
+      res,
+      makeJoinDeps({
+        firestoreCreateDocument: async () => {
+          created = true
+        },
+      }),
+    )
+    check('join-api: wrong code returns 403 and does not register user', out.statusCode === 403 && !created)
+  }
+
+  // 2. Correct access code -> 200 and stores NO email in contestParticipants
+  {
+    let writtenFields: Record<string, unknown> | null = null
+    const { res, out } = makeJoinRes()
+    await handleContestJoinRequest(
+      { method: 'POST', body: { contestId: 'c1', accessCode: 'k7m2qx9p', idToken: 'tok' } },
+      res,
+      makeJoinDeps({
+        firestoreCreateDocument: async (_p, _t, _path, fields) => {
+          writtenFields = fields
+        },
+      }),
+    )
+    check(
+      'join-api: valid code creates participant doc without email PII',
+      out.statusCode === 200 &&
+        out.body.joined === true &&
+        writtenFields !== null &&
+        !('email' in writtenFields) &&
+        (writtenFields as Record<string, unknown>).userId === 'uid-alice',
+      JSON.stringify(writtenFields),
+    )
+  }
+
+  // 3. Duplicate join -> 200 alreadyJoined
+  {
+    const { res, out } = makeJoinRes()
+    await handleContestJoinRequest(
+      { method: 'POST', body: { contestId: 'c1', accessCode: 'WRONG', idToken: 'tok' } },
+      res,
+      makeJoinDeps({
+        firestoreGet: async (_p, _t, path) => {
+          if (path === 'contests/c1') {
+            return {
+              fields: {
+                lifecycle: encStr('published'),
+                visibility: encStr('private'),
+                endAt: { timestampValue: futureEnd },
+              },
+            }
+          }
+          if (path === 'contestParticipants/c1_uid-alice') {
+            return { fields: { displayName: encStr('Alice') } }
+          }
+          throw Object.assign(new Error('not found'), { status: 404 })
+        },
+      }),
+    )
+    check(
+      'join-api: existing participant returns 200 alreadyJoined',
+      out.statusCode === 200 && out.body.alreadyJoined === true,
+    )
+  }
+
+  // 4. Expired contest -> 410
+  {
+    const { res, out } = makeJoinRes()
+    await handleContestJoinRequest(
+      { method: 'POST', body: { contestId: 'c1', accessCode: 'K7M2QX9P', idToken: 'tok' } },
+      res,
+      makeJoinDeps({
+        now: () => Date.parse(futureEnd) + 1000,
+      }),
+    )
+    check('join-api: ended contest returns 410', out.statusCode === 410)
+  }
+}
+
+// --- (k) Priority 2: PDF & PNG standings export checks ---------------------
+{
+  const exportData = buildStandingsExportData({
+    contest: {
+      title: 'CodePath Winter Cup 2026',
+      contestProblems: scoringProblems,
+      scoring: DEFAULT_SCORING,
+    },
+    rows: icpcRows,
+    statusLabel: 'Live standings',
+    exportedAtMs: P5,
+  })
+  const exportRaw = JSON.stringify(exportData)
+  check(
+    'export-data: contains contest title, Dhaka time, CodePath brand, no emails/userIds',
+    exportData.brand === 'CodePath' &&
+      exportData.contestTitle === 'CodePath Winter Cup 2026' &&
+      exportData.exportedAtText.includes('(Asia/Dhaka)') &&
+      exportData.headers.join(',') === '#,Participant,Solved,Penalty,A,B' &&
+      !exportRaw.includes('@') &&
+      !exportRaw.includes('"u1"'),
+  )
+
+  const layout = computeStandingsPngLayout(exportData)
+  const noColumnOverlap = layout.columns.every(
+    (col, i) => i === layout.columns.length - 1 || col.x + col.width <= layout.columns[i + 1].x,
+  )
+  const lastCol = layout.columns[layout.columns.length - 1]
+  check(
+    'export-png-layout: zero column overlap and clean right margin',
+    noColumnOverlap && lastCol.x + lastCol.width + layout.paddingX <= layout.width,
+  )
+
+  // Multi-page PDF check (65 participants with 8 problems)
+  const manyProblems = Array.from({ length: 8 }, (_, idx) => ({
+    problemId: `mp${idx}`,
+    letter: letterForIndex(idx),
+    points: 100,
+    order: idx,
+    availableAt: null,
+  }))
+  const manyRows = Array.from({ length: 65 }, (_, idx) => ({
+    userId: `secret-uid-${idx}@example.com`,
+    displayName: `Contestant ${idx + 1}`,
+    solvedCount: 2,
+    penaltyMinutes: 40 + idx,
+    points: 200,
+    lastAcceptedAt: P5 + idx * 60_000,
+    problems: Object.fromEntries(
+      manyProblems.map((p, pIdx) => [
+        p.problemId,
+        {
+          letter: p.letter,
+          status: pIdx < 2 ? ('solved' as const) : ('unattempted' as const),
+          attempts: pIdx < 2 ? 1 : 0,
+          wrongBeforeAc: 0,
+          acMinutes: pIdx < 2 ? 15 : null,
+        },
+      ]),
+    ),
+  }))
+  const largeExport = buildStandingsExportData({
+    contest: {
+      title: 'Large Multi-Page Round',
+      contestProblems: manyProblems,
+      scoring: DEFAULT_SCORING,
+    },
+    rows: manyRows,
+    statusLabel: 'Final standings',
+    exportedAtMs: P5,
+  })
+  const pdfBytes = generateStandingsPdfBytes(largeExport)
+  const pdfAscii = Buffer.from(pdfBytes).toString('latin1')
+  const pageMatches = pdfAscii.match(/\/Type \/Page\b/g) ?? []
+  check(
+    'export-pdf: valid PDF header, multi-page for 65 rows, no secret userId/email PII',
+    pdfAscii.startsWith('%PDF-') &&
+      pageMatches.length >= 2 &&
+      !JSON.stringify(largeExport).includes('@example.com') &&
+      !JSON.stringify(largeExport).includes('secret-uid-'),
+    `pages=${pageMatches.length} bytes=${pdfBytes.length}`,
+  )
+}
 
 // --- Summary ---------------------------------------------------------------
 console.log(`\n${passed} passed, ${failed} failed`)

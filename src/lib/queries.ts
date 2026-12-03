@@ -239,6 +239,12 @@ export function mapContest(id: string, raw: DocumentData): Contest {
     bannerUrl: typeof raw.bannerUrl === 'string' ? raw.bannerUrl : undefined,
     accessCodeHash: typeof raw.accessCodeHash === 'string' ? raw.accessCodeHash : null,
     passwordHash: typeof raw.passwordHash === 'string' ? raw.passwordHash : null,
+    requiresAccessCode:
+      raw.requiresAccessCode === true ||
+      (typeof raw.accessCodeHash === 'string' && raw.accessCodeHash.length > 0),
+    requiresPassword:
+      raw.requiresPassword === true ||
+      (typeof raw.passwordHash === 'string' && raw.passwordHash.length > 0),
     contestProblems,
     scoring,
     rules: typeof raw.rules === 'string' ? raw.rules : undefined,
